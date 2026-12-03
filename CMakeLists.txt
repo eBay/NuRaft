@@ -144,7 +144,7 @@ else()
         set(LIBCRYPTO ${OPENSSL_CRYPTO_LIBRARY})
     endmacro()
 
-    # Search for static OpenSSL. If provided, DEPS_PREFIX is used as the root.
+    # Search for system OpenSSL. If provided, DEPS_PREFIX is used as the root.
     macro(NURAFT_USE_SYSTEM_OPENSSL)
         # FindOpenSSL does not detect OpenSSL installed by homebrew.
         if(APPLE)
@@ -154,7 +154,7 @@ else()
 
         # This needs to be mantained for backwards compatibility.
         set(OPENSSL_ROOT_DIR ${DEPS_PREFIX})
-        set(OPENSSL_USE_STATIC_LIBS TRUE)
+        option(OPENSSL_USE_STATIC_LIBS "Prefer static system OpenSSL libraries" ON)
 
         find_package(OpenSSL QUIET)
 

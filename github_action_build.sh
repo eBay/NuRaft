@@ -17,7 +17,9 @@ if [ -z "${GITHUB_HEAD_REF}" ]; then
     make -j2 raft_cov
 else
     echo "pull request sha: ${GITHUB_SHA}"
-    cmake -DCMAKE_BUILD_TYPE=Debug -DADDRESS_SANITIZER=1 -DENABLE_RAFT_STATS=1 ../
+    # Static OpenSSL on the runner pulls non-PIC zlib into libnuraft.so.
+    cmake -DCMAKE_BUILD_TYPE=Debug -DADDRESS_SANITIZER=1 -DENABLE_RAFT_STATS=1 \
+        -DOPENSSL_USE_STATIC_LIBS=OFF ../
     make -j2
     ./runtests.sh
 fi

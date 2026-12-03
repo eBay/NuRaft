@@ -85,6 +85,10 @@ build$ cmake ../
 build$ make
 ```
 
+CMake searches for static system OpenSSL libraries by default. To use shared
+OpenSSL libraries if available, configure a fresh build directory with
+`-DOPENSSL_USE_STATIC_LIBS=OFF`.
+
 Run unit tests
 ```sh
 build$ ./runtests.sh
