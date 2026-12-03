@@ -1123,17 +1123,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         );
     }
 
-    if (ctx_->get_params()->track_peers_sm_commit_idx_) {
-        // If peer track mode is enabled, we should send
-        // the current SM committed index to the leader.
-        resp_appendix appendix;
-        appendix.extra_order_ = resp_appendix::NOTIFYING_SM_COMMITTED_INDEX;
-        appendix.sm_committed_idx_ = sm_commit_index_.load();
-        resp->set_ctx( appendix.serialize() );
-        p_tr("appended extra order %s, sm committed index: %" PRIu64,
-             resp_appendix::extra_order_msg(appendix.extra_order_),
-             appendix.sm_committed_idx_);
-    }
+    resp_appendix appendix;
+    appendix.extra_order_ = resp_appendix::NOTIFYING_SM_COMMITTED_INDEX;
+    appendix.sm_committed_idx_ = sm_commit_index_.load();
+    resp->set_ctx( appendix.serialize() );
+    p_tr("appended extra order %s, sm committed index: %" PRIu64,
+         resp_appendix::extra_order_msg(appendix.extra_order_),
+         appendix.sm_committed_idx_);
 
     p_tr("batch size hint: %" PRId64 " bytes, flags: %" PRIx64,
          bs_hint, resp->get_extra_flags());
@@ -1228,8 +1224,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         }
 
         bool sm_committed_idx_updated = false;
-        if (resp.get_ctx() &&
-            ctx_->get_params()->track_peers_sm_commit_idx_) {
+        if (resp.get_ctx()) {
             // If the response contains appendix, it should be
             // `resp_appendix` type.
             ptr<resp_appendix> appendix = resp_appendix::deserialize(*resp.get_ctx());
@@ -1243,7 +1238,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
                     sm_committed_idx_updated = true;
                 }
 
-                if (sm_committed_idx_updated &&
+                if (ctx_->get_params()->track_peers_sm_commit_idx_ &&
                     prev_sm_committed_idx < new_sm_committed_idx) {
                     uint64_t target_idx = find_sm_commit_idx_to_notify();
                     target_idx = update_sm_commit_notifier_target_idx(target_idx);

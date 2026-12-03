@@ -679,14 +679,13 @@ public:
         ulong last_log_idx_;
 
         /**
-         * The last committed log index of the peer's state machine,
-         * from this server's point of view. It can be smaller than
-         * `last_log_idx_` if the peer has appended the log but has not
-         * committed it yet (e.g., due to slow or deadlocked commit threads).
+         * Best-effort sample of the last log index applied to the peer's
+         * state machine, from its latest successful AppendEntries reply.
+         * It can be smaller than `last_log_idx_` if the peer has appended
+         * entries it has not yet applied.
          *
-         * NOTE: This field is meaningful only when
-         * `raft_params::track_peers_sm_commit_idx_` is enabled. Otherwise,
-         * it will always be 0.
+         * Zero means unknown (e.g., the reply did not include a report).
+         * Available even when `raft_params::track_peers_sm_commit_idx_` is off.
          */
         ulong last_sm_committed_idx_;
 

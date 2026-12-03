@@ -635,8 +635,12 @@ public:
 
     /**
      * (Experimental)
-     * If `true`, the leader will track the commit index of each peers' state machine.
-     * It can be used along with `use_full_consensus_among_healthy_members_`
+     * If `true`, the leader waits for the required peers' state machines to
+     * apply the log before returning success to the client. It can be used
+     * along with `use_full_consensus_among_healthy_members_`.
+     *
+     * If `false` (default), client writes do not wait for peer apply. Peer
+     * apply indices are still available for best-effort monitoring.
      */
     bool track_peers_sm_commit_idx_;
 
