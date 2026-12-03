@@ -37,6 +37,13 @@ limitations under the License.
 
 #include <stdio.h>
 
+#ifdef __linux__
+    #include <dirent.h>
+    #include <fstream>
+    #include <future>
+    #include <pthread.h>
+#endif
+
 // Same condition as `CUSTOM_SSL_CTX_SUPPORTED` in `asio_service.cxx`.
 #if !SSL_LIBRARY_NOT_FOUND && (defined(__linux__) || defined(__APPLE__))
     #include <openssl/ssl.h>
@@ -53,6 +60,59 @@ using namespace raft_functional_common;
 static bool flag_bg_snapshot_io = false;
 
 namespace asio_service_test {
+
+#ifdef __linux__
+/**
+ * Start the first outbound resolution on a named Raft worker and inspect the live Linux threads.
+ * A bound loopback port keeps the request local. The test waits for submission, which starts the resolver thread.
+ */
+int resolver_worker_thread_name_test() {
+    asio::io_context loopback_context;
+    asio::ip::tcp::acceptor acceptor(loopback_context);
+    acceptor.open(asio::ip::tcp::v4());
+    acceptor.bind(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+
+    std::promise<std::string> submitting_worker;
+    auto submitted = submitting_worker.get_future();
+    asio_service::options options;
+    options.thread_pool_size_ = 1;
+    asio_service service(options);
+    auto client = service.create_client("127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()));
+    CHK_NONNULL(client.get());
+
+    // Run send on the Raft worker so a lazy resolver would inherit that worker's name.
+    timer_task<void>::executor send = [client, &submitting_worker] {
+        auto request = cs_new<req_msg>(1, msg_type::request_vote_request, 1, 2, 0, 0, 0);
+        // The test observes submission. It can discard the result of the loopback RPC.
+        rpc_handler done = [](ptr<resp_msg>&, ptr<rpc_exception>&) {};
+        client->send(request, done, 1000);
+        char name[16] = {};
+        if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0) {
+            name[0] = '\0';
+        }
+        submitting_worker.set_value(name);
+    };
+    ptr<delayed_task> task = cs_new<timer_task<void>>(send);
+    service.schedule(task, 1);
+    CHK_TRUE(submitted.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHK_EQ(std::string("nuraft_w_0"), submitted.get());
+
+    std::unique_ptr<DIR, int (*)(DIR*)> tasks(opendir("/proc/self/task"), closedir);
+    CHK_NONNULL(tasks.get());
+    size_t raft_workers = 0;
+    size_t resolver_workers = 0;
+    while (const auto* entry = readdir(tasks.get())) {
+        std::ifstream comm(std::string("/proc/self/task/") + entry->d_name + "/comm");
+        std::string name;
+        std::getline(comm, name);
+        if (name == "nuraft_w_0") ++raft_workers;
+        if (name == "nuraft_dns") ++resolver_workers;
+    }
+    CHK_EQ(1, raft_workers);
+    CHK_EQ(1, resolver_workers);
+    return 0;
+}
+#endif
 
 int make_group_test() {
     reset_log_files();
@@ -2273,6 +2333,11 @@ int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
     ts.options.printTestMessage = true;
+
+#ifdef __linux__
+    ts.doTest( "resolver worker has a distinct thread name",
+               resolver_worker_thread_name_test );
+#endif
 
     ts.doTest( "make group test",
                make_group_test );
