@@ -156,6 +156,11 @@ else()
         set(OPENSSL_ROOT_DIR ${DEPS_PREFIX})
         set(OPENSSL_USE_STATIC_LIBS TRUE)
 
+        # FindOpenSSL only searches for `.a` when OPENSSL_USE_STATIC_LIBS is
+        # set, so if OpenSSL depends on zlib it would pick up the non-PIC
+        # `libz.a`, which cannot be linked into the shared library.
+        # Find zlib beforehand so that the shared one is cached and reused.
+        find_package(ZLIB QUIET)
         find_package(OpenSSL QUIET)
 
         if(OpenSSL_FOUND)
@@ -242,14 +247,14 @@ include_directories(BEFORE
 
 # === Compiler options ===
 if(ADDRESS_SANITIZER)
-    add_compile_options(-fsanitize=address -fuse-ld=gold)
-    add_link_options(-fsanitize=address -fuse-ld=gold)
+    add_compile_options(-fsanitize=address)
+    add_link_options(-fsanitize=address)
     message(STATUS "---- ADDRESS SANITIZER IS ON ----")
 endif()
 
 if(THREAD_SANITIZER)
-    add_compile_options(-fsanitize=thread -fuse-ld=gold)
-    add_link_options(-fsanitize=thread -fuse-ld=gold)
+    add_compile_options(-fsanitize=thread)
+    add_link_options(-fsanitize=thread)
     add_compile_definitions(SUPPRESS_TSAN_FALSE_ALARMS=1)
     message(STATUS "---- THREAD SANITIZER IS ON ----")
 endif()
