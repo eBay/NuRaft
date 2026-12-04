@@ -55,13 +55,17 @@ limitations under the License.
 #endif
 
 #include <atomic>
+#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <list>
 #include <mutex>
 #include <thread>
 
-#ifdef __linux__
+#if defined(__APPLE__)
+    #include <mach/thread_info.h>
+    #include <pthread.h>
+#elif defined(__linux__)
     #include <pthread.h>
 #endif
 
@@ -243,24 +247,41 @@ public:
     }
 };
 
+/** Set this thread's diagnostic name using the native OS limit and pthread signature. */
+static int set_current_thread_name(const char* name) noexcept {
+#if defined(__APPLE__)
+    char short_name[MAXTHREADNAMESIZE];
+    std::snprintf(short_name, sizeof(short_name), "%s", name);
+    return pthread_setname_np(short_name);
+#elif defined(__linux__)
+    char short_name[16];
+    std::snprintf(short_name, sizeof(short_name), "%s", name);
+    return pthread_setname_np(pthread_self(), short_name);
+#else
+    (void)name;
+    return 0;
+#endif
+}
+
 #ifdef __linux__
 /**
  * Give the lazily created Asio resolver thread its own Linux task name.
  * A new pthread inherits the caller's name. Rename only the current thread
  * during the first submission, then restore it even if submission throws.
+ * macOS initializes a new pthread with an empty name.
  */
 class resolver_thread_name_scope {
 public:
     /** Save this thread's name before giving it the resolver's inherited name. */
     resolver_thread_name_scope() {
         renamed_ = pthread_getname_np(pthread_self(), original_, sizeof(original_)) == 0 &&
-                   pthread_setname_np(pthread_self(), "nuraft_dns") == 0;
+                   set_current_thread_name("nuraft_dns") == 0;
     }
 
     /** Restore the name on the same thread when the resolver submission returns. */
     ~resolver_thread_name_scope() {
         if (renamed_) {
-            pthread_setname_np(pthread_self(), original_);
+            set_current_thread_name(original_);
         }
     }
 
@@ -2333,11 +2354,7 @@ std::string asio_service_impl::get_password
 void asio_service_impl::worker_entry() {
     uint32_t worker_id = worker_id_.fetch_add(1);
     std::string thread_name = "nuraft_w_" + std::to_string(worker_id);
-#ifdef __linux__
-    pthread_setname_np(pthread_self(), thread_name.c_str());
-#elif __APPLE__
-    pthread_setname_np(thread_name.c_str());
-#endif
+    set_current_thread_name(thread_name.c_str());
 
     p_in("spawned asio worker thread %s, current threads: %u",
          thread_name.c_str(),

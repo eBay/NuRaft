@@ -37,11 +37,15 @@ limitations under the License.
 
 #include <stdio.h>
 
-#ifdef __linux__
-    #include <dirent.h>
-    #include <fstream>
+#if defined(__linux__) || defined(__APPLE__)
     #include <future>
     #include <pthread.h>
+#endif
+#if defined(__linux__)
+    #include <dirent.h>
+    #include <fstream>
+#elif defined(__APPLE__)
+    #include <mach/mach.h>
 #endif
 
 // Same condition as `CUSTOM_SSL_CTX_SUPPORTED` in `asio_service.cxx`.
@@ -61,9 +65,9 @@ static bool flag_bg_snapshot_io = false;
 
 namespace asio_service_test {
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 /**
- * Start the first outbound resolution on a named Raft worker and inspect the live Linux threads.
+ * Start the first outbound resolution on a named Raft worker and inspect the live thread names.
  * A bound loopback port keeps the request local. The test waits for submission, which starts the resolver thread.
  */
 int resolver_worker_thread_name_test() {
@@ -97,9 +101,10 @@ int resolver_worker_thread_name_test() {
     CHK_TRUE(submitted.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     CHK_EQ(std::string("nuraft_w_0"), submitted.get());
 
+    size_t raft_workers = 0;
+#ifdef __linux__
     std::unique_ptr<DIR, int (*)(DIR*)> tasks(opendir("/proc/self/task"), closedir);
     CHK_NONNULL(tasks.get());
-    size_t raft_workers = 0;
     size_t resolver_workers = 0;
     while (const auto* entry = readdir(tasks.get())) {
         std::ifstream comm(std::string("/proc/self/task/") + entry->d_name + "/comm");
@@ -108,8 +113,28 @@ int resolver_worker_thread_name_test() {
         if (name == "nuraft_w_0") ++raft_workers;
         if (name == "nuraft_dns") ++resolver_workers;
     }
+#elif defined(__APPLE__)
+    // Enumerate the live Mach threads so a second Raft name fails the same test on macOS.
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t thread_count = 0;
+    const auto self = mach_task_self();
+    CHK_EQ(KERN_SUCCESS, task_threads(self, &threads, &thread_count));
+    for (mach_msg_type_number_t index = 0; index < thread_count; ++index) {
+        thread_extended_info_data_t info = {};
+        mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[index], THREAD_EXTENDED_INFO,
+                        reinterpret_cast<thread_info_t>(&info), &size) == KERN_SUCCESS &&
+            std::string(info.pth_name) == "nuraft_w_0") {
+            ++raft_workers;
+        }
+        mach_port_deallocate(self, threads[index]);
+    }
+    vm_deallocate(self, reinterpret_cast<vm_address_t>(threads), thread_count * sizeof(*threads));
+#endif
     CHK_EQ(1, raft_workers);
+#ifdef __linux__
     CHK_EQ(1, resolver_workers);
+#endif
     return 0;
 }
 #endif
@@ -2334,7 +2359,7 @@ int main(int argc, char** argv) {
 
     ts.options.printTestMessage = true;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     ts.doTest( "resolver worker has a distinct thread name",
                resolver_worker_thread_name_test );
 #endif
