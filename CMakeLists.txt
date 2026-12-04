@@ -156,6 +156,11 @@ else()
         set(OPENSSL_ROOT_DIR ${DEPS_PREFIX})
         set(OPENSSL_USE_STATIC_LIBS TRUE)
 
+        # FindOpenSSL only searches for `.a` when OPENSSL_USE_STATIC_LIBS is
+        # set, so if OpenSSL depends on zlib it would pick up the non-PIC
+        # `libz.a`, which cannot be linked into the shared library.
+        # Find zlib beforehand so that the shared one is cached and reused.
+        find_package(ZLIB QUIET)
         find_package(OpenSSL QUIET)
 
         if(OpenSSL_FOUND)
