@@ -95,27 +95,27 @@ public:
 
 public:
     int32 get_id() const {
-        return config_->get_id();
+        return cfg()->get_id();
     }
 
     const std::string& get_endpoint() const {
-        return config_->get_endpoint();
+        return cfg()->get_endpoint();
     }
 
     bool is_learner() const {
-        return config_->is_learner();
+        return cfg()->is_learner();
     }
 
     bool is_new_joiner() const {
-        return config_->is_new_joiner();
+        return cfg()->is_new_joiner();
     }
 
     const srv_config& get_config() {
-        return *config_;
+        return *cfg();
     }
 
     void set_config(ptr<srv_config> new_config) {
-        config_ = new_config;
+        std::atomic_store(&config_, new_config);
     }
 
     ptr<delayed_task>& get_hb_task() {
@@ -395,6 +395,12 @@ private:
     /**
      * Information (config) of this server.
      */
+    // `config_` can be replaced by `set_config()` (commit thread) while RPC
+    // threads read it, so it must only be accessed via `cfg()` / `set_config()`.
+    ptr<srv_config> cfg() const {
+        return std::atomic_load(&config_);
+    }
+
     ptr<srv_config> config_;
 
     /**
