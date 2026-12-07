@@ -19,6 +19,7 @@ limitations under the License.
 #include "buffer_serializer.hxx"
 #include "crc32.hxx"
 
+#include <cstring>
 #include <stdexcept>
 
 namespace nuraft {
@@ -83,34 +84,72 @@ uint32_t read_word(const byte* bytes) {
            (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
 }
 
+/** Parse little-endian fields from borrowed receive bytes without constructing an intermediate buffer. */
+class request_reader {
+public:
+    /** Borrow the frame for the duration of synchronous decoding. */
+    request_reader(const byte* frame, size_t size) : current_(frame), remaining_(size) {}
+
+    /** Advance only when the requested field is fully contained in the frame. */
+    const byte* take(size_t size) {
+        if (size > remaining_) {
+            throw std::runtime_error("Truncated Raft request");
+        }
+        const auto* start = current_;
+        current_ += size;
+        remaining_ -= size;
+        return start;
+    }
+
+    /** Read an unsigned little-endian integer without depending on host alignment or byte order. */
+    template<typename Number>
+    Number number() {
+        const auto* bytes = take(sizeof(Number));
+        Number value = 0;
+        for (size_t index = 0; index < sizeof(Number); ++index) {
+            value |= static_cast<Number>(bytes[index]) << (index * 8);
+        }
+        return value;
+    }
+
+    /** Return the number of undecoded bytes remaining in this frame. */
+    size_t remaining() const { return remaining_; }
+
+private:
+    /** Borrowed pointer to the next field, valid until the enclosing receive returns. */
+    const byte* current_;
+    /** Bytes left until the known frame boundary. */
+    size_t remaining_;
+};
+
 /** Validate message extent and checksum before reading variable-width fields. */
-uint32_t read_trailer(buffer& frame, bool request) {
+uint32_t read_trailer(const byte* frame, size_t size, bool request) {
     const auto header_size = request ? request_header_size : response_header_size;
-    if (frame.size() < header_size || frame_size(frame.data_begin(), request) != frame.size()) {
+    if (size < header_size || frame_size(frame, request) != size) {
         throw std::runtime_error("Raft RPC frame length disagrees with its header");
     }
-    buffer_serializer trailer(frame);
-    trailer.pos(header_size - trailer_size);
-    const auto word = trailer.get_u64();
-    const auto flags = static_cast<uint32_t>(word >> 32);
-    if (request && (flags & entire_crc) && static_cast<uint32_t>(word) != checksum(frame, header_size, true)) {
-        throw std::runtime_error("Raft RPC checksum mismatch");
+    const auto* trailer = frame + header_size - trailer_size;
+    const auto flags = read_word(trailer + sizeof(uint32_t));
+    if (request && (flags & entire_crc)) {
+        const auto crc = crc32_8(frame, header_size - trailer_size, 0);
+        if (read_word(trailer) != crc32_8(frame + header_size, size - header_size, crc)) {
+            throw std::runtime_error("Raft RPC checksum mismatch");
+        }
     }
     return flags;
 }
 
 /** Recreate the legacy corruption hook arguments from the complete request frame. */
-void report_corruption(buffer& frame, const asio_service_options& options) {
-    if (!options.corrupted_msg_handler_) {
+void report_corruption(const byte* frame, size_t size, const asio_service_options& options) {
+    if (!options.corrupted_msg_handler_ || size < request_header_size) {
         return;
     }
     auto header = buffer::alloc(request_header_size);
-    buffer_serializer read(frame);
-    read.get_buffer(header);
+    std::memcpy(header->data_begin(), frame, request_header_size);
     ptr<buffer> payload;
-    if (frame.size() > request_header_size) {
-        payload = buffer::alloc(frame.size() - request_header_size);
-        read.get_buffer(payload);
+    if (size > request_header_size) {
+        payload = buffer::alloc(size - request_header_size);
+        std::memcpy(payload->data_begin(), frame + request_header_size, payload->size());
     }
     options.corrupted_msg_handler_(header, payload);
 }
@@ -192,45 +231,48 @@ ptr<buffer> encode_request(req_msg& request, const asio_service_options& options
 }
 
 ptr<req_msg> decode_request(buffer& frame, const asio_service_options& options) {
+    return decode_request(frame.data_begin(), frame.size(), options);
+}
+
+ptr<req_msg> decode_request(const byte* frame, size_t frame_size, const asio_service_options& options) {
     ptr<req_msg> request;
     std::string metadata;
     try {
-        const auto flags = read_trailer(frame, true);
-        buffer_serializer in(frame);
-        in.pos(1);
-        const auto type = static_cast<msg_type>(in.get_u8());
-        const auto source = in.get_i32();
-        const auto destination = in.get_i32();
-        const auto term = in.get_u64();
-        const auto log_term = in.get_u64();
-        const auto log_index = in.get_u64();
-        const auto commit_index = in.get_u64();
+        const auto flags = read_trailer(frame, frame_size, true);
+        request_reader in(frame + 1, frame_size - 1);
+        const auto type = static_cast<msg_type>(in.number<uint8_t>());
+        const auto source = static_cast<int32_t>(in.number<uint32_t>());
+        const auto destination = static_cast<int32_t>(in.number<uint32_t>());
+        const auto term = in.number<uint64_t>();
+        const auto log_term = in.number<uint64_t>();
+        const auto log_index = in.number<uint64_t>();
+        const auto commit_index = in.number<uint64_t>();
         request = cs_new<req_msg>(term, type, source, destination, log_term, log_index, commit_index);
         if (flags & mark_down) {
             request->set_extra_flags(request->get_extra_flags() | req_msg::EXCLUDED_FROM_THE_QUORUM);
         }
-        in.pos(request_header_size);
+        request_reader payload(frame + request_header_size, frame_size - request_header_size);
         if (flags & include_meta) {
-            metadata = in.get_str();
+            const auto length = payload.number<uint32_t>();
+            metadata.assign(reinterpret_cast<const char*>(payload.take(length)), length);
         }
-        while (in.pos() < frame.size()) {
-            const auto entry_term = in.get_u64();
-            const auto entry_type = static_cast<log_val_type>(in.get_u8());
-            const auto timestamp = flags & log_timestamp ? in.get_u64() : 0;
-            const bool has_crc = flags & entry_crc ? in.get_u8() != 0 : false;
-            const auto crc = flags & entry_crc ? in.get_u32() : 0;
-            const auto size = in.get_u32();
-            const void* data = in.get_raw(size);
-            if (has_crc && crc32_8(static_cast<const byte*>(data), size, 0) != crc) {
+        while (payload.remaining()) {
+            const auto entry_term = payload.number<uint64_t>();
+            const auto entry_type = static_cast<log_val_type>(payload.number<uint8_t>());
+            const auto timestamp = flags & log_timestamp ? payload.number<uint64_t>() : 0;
+            const bool has_crc = flags & entry_crc ? payload.number<uint8_t>() != 0 : false;
+            const auto crc = flags & entry_crc ? payload.number<uint32_t>() : 0;
+            const auto size = payload.number<uint32_t>();
+            const auto* data = payload.take(size);
+            if (has_crc && crc32_8(data, size, 0) != crc) {
                 throw std::runtime_error("Raft log entry checksum mismatch");
             }
             auto entry = buffer::alloc(size);
-            buffer_serializer out(entry);
-            out.put_raw(data, size);
+            std::memcpy(entry->data_begin(), data, size);
             request->log_entries().push_back(cs_new<log_entry>(entry_term, entry, entry_type, timestamp, has_crc, crc, false));
         }
     } catch (const std::runtime_error&) {
-        report_corruption(frame, options);
+        report_corruption(frame, frame_size, options);
         throw;
     }
     if (options.read_req_meta_ && (!metadata.empty() || options.invoke_req_cb_on_empty_meta_) &&
@@ -285,7 +327,7 @@ ptr<buffer> encode_response(req_msg& request, resp_msg& response, const asio_ser
 }
 
 ptr<resp_msg> decode_response(buffer& frame, req_msg& request, const asio_service_options& options) {
-    const auto flags = read_trailer(frame, false);
+    const auto flags = read_trailer(frame.data_begin(), frame.size(), false);
     buffer_serializer in(frame);
     in.pos(1);
     const auto type = static_cast<msg_type>(in.get_u8());

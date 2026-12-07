@@ -22,6 +22,21 @@ limitations under the License.
 
 namespace nuraft {
 
+class peer;
+class logger;
+
+/**
+ * Send an AppendEntries message over a negotiated replication stream.
+ * Returns false when the caller should use RPC. An admitted send counts the
+ * peer's in-flight bytes before the stream can deliver its cumulative response.
+ */
+bool try_quic_replication(rpc_client& client, const ptr<peer>& destination,
+                          ptr<req_msg>& request, const rpc_handler& completion,
+                          size_t payload_bytes, bool streaming);
+
+/** Return the process-wide count of append streams that have returned an accepted acknowledgement. */
+uint64_t quic_replication_streams_used();
+
 class quic_rpc_engine;
 
 /** Supplies the transport portion of asio_service and borrows its existing deadline scheduler. */
@@ -31,7 +46,8 @@ public:
     using deadline_scheduler = std::function<void(uint64_t, std::function<void()>)>;
 
     /** Open one MsQuic registration with separate client and server TLS configurations. */
-    quic_rpc_transport(const asio_service_options& options, deadline_scheduler schedule_timeout);
+    quic_rpc_transport(const asio_service_options& options, deadline_scheduler schedule_timeout,
+                       ptr<logger> logger);
     /** Stop the registration and wait for listeners, connections, and stream callbacks. */
     ~quic_rpc_transport();
 

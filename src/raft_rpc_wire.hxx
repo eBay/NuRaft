@@ -38,6 +38,9 @@ ptr<buffer> encode_request(req_msg& request, const asio_service_options& options
 /** Decode a complete request, reporting corrupt content through the configured hook. */
 ptr<req_msg> decode_request(buffer& frame, const asio_service_options& options);
 
+/** Decode a complete borrowed frame. The resulting log entries own their payloads. */
+ptr<req_msg> decode_request(const byte* frame, size_t size, const asio_service_options& options);
+
 /** Encode the response context, metadata, batch hint and result code after a fixed header. */
 ptr<buffer> encode_response(req_msg& request, resp_msg& response, const asio_service_options& options);
 

@@ -128,6 +128,12 @@ if(NOT DISABLE_ASIO)
     if(NURAFT_USE_MSQUIC)
         unit_test(NAME quic_execution_config_test
             SOURCES asio/quic_execution_config_test.cxx)
+        unit_test(NAME quic_replication_stream_test
+            SOURCES
+            asio/quic_replication_stream_test.cxx
+            ${EXAMPLES_SRC}/logger.cc
+            ${EXAMPLES_SRC}/in_memory_log_store.cxx
+            TIMEOUT 90)
     endif()
 endif()
 

@@ -329,6 +329,18 @@ bool raft_server::request_append_entries(ptr<peer> p) {
         }
         bool streaming = last_streamed_log_idx > 0;
 
+        if (streaming && params->min_streaming_batch_entries_ > 1 &&
+            p->get_bytes_in_flight() > 0) {
+            const ulong next_unsent = last_streamed_log_idx + 1;
+            const ulong next_available = log_store_->next_slot();
+            if (next_available > next_unsent &&
+                next_available - next_unsent < params->min_streaming_batch_entries_) {
+                // A new entry or an in-flight response will revisit this peer. The final
+                // response clears the byte count, so even a single remaining entry is sent.
+                return true;
+            }
+        }
+
         if (streaming || p->make_busy()) {
             p_tr("send request to %d, streaming: %d, is_busy: %d\n", (int)p->get_id(),
                  streaming, p->is_busy());

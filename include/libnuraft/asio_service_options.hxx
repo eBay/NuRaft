@@ -321,6 +321,22 @@ struct asio_service_options {
 #else
     asio::io_context* custom_io_context_;
 #endif
+
+    /**
+     * Offer the dedicated MsQuic append stream to peers that also enable it.
+     * The existing RPC protocol remains available for mixed-version peers and control messages.
+     */
+    bool quic_native_replication_ = false;
+
+    /**
+     * Let MsQuic copy queued sends by default. Disabling retains caller-owned frames
+     * through transport acknowledgement.
+     */
+    bool quic_send_buffering_ = true;
+
+    /** Apply compatible append frames from one MsQuic receive event as a single Raft batch. */
+    bool quic_combine_append_frames_ = false;
+
 };
 
 }

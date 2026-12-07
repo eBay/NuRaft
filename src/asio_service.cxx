@@ -2189,7 +2189,7 @@ asio_service_impl::asio_service_impl(const asio_service::options& opt,
                 }
             });
         };
-        quic_transport_.reset(new quic_rpc_transport(opt, std::move(deadline)));
+        quic_transport_.reset(new quic_rpc_transport(opt, std::move(deadline), l_));
         p_in("using MsQuic for NuRaft RPC");
     }
     const bool use_asio_tls = my_opt_.enable_ssl_ && !quic_transport_;
