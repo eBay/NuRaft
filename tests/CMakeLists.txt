@@ -125,6 +125,10 @@ if(NOT DISABLE_ASIO)
         ${EXAMPLES_SRC}/in_memory_log_store.cxx
         SKIP
     )
+    if(NURAFT_USE_MSQUIC)
+        unit_test(NAME quic_execution_config_test
+            SOURCES asio/quic_execution_config_test.cxx)
+    endif()
 endif()
 
 # === Other modules ===

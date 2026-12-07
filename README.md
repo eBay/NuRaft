@@ -115,6 +115,26 @@ to build locally and export the package to conan cache/repository or use it in *
 1. You can control supported build options via command line as well, ex:
     `conan build . -o build_tests=True`
 
+### Select the RPC transport
+
+The same Conan recipe builds both variants. ASIO is the default.
+
+```sh
+conan create . -o '&:msquic=False'  # ASIO
+conan create . -o '&:msquic=True'   # MsQuic
+```
+
+The MsQuic variant requires a Conan remote with `msquic/2.6.4` and uses QUIC
+for peers configured with file-based TLS credentials. The peer port must carry
+UDP on every voter. The ASIO scheduler still runs Raft timers. Cleartext and
+ASIO-specific TLS, resolver, or I/O context configurations use the ASIO
+transport.
+
+When building a consumer, set `-o 'nuraft/*:msquic=True'` to select the MsQuic
+package variant. A positive `asio_service_options::thread_pool_size_` sets
+the MsQuic worker count at process startup. Zero selects the process default.
+Explicit settings for services in the same process must agree.
+
 How to Use
 ----------
 Please refer to [this document](./docs/how_to_use.md).

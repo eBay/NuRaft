@@ -140,8 +140,12 @@ struct asio_service_options {
         {}
 
     /**
-     * Number of ASIO worker threads.
-     * If zero, it will be automatically set to number of cores.
+     * Number of network worker threads.
+     * With ASIO, zero selects the number of cores.
+     * With MsQuic, a positive value selects the process-wide partition count,
+     * with one low-latency transport worker per partition. Zero uses MsQuic's
+     * automatic setting or an existing process pool. All nonzero settings in
+     * the same process must agree. A separate ASIO thread runs Raft timers.
      */
     size_t thread_pool_size_;
 

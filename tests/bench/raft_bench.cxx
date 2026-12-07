@@ -22,6 +22,15 @@ limitations under the License.
 #include "latency_collector.h"
 #include "test_common.h"
 
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 using namespace nuraft;
 using namespace raft_functional_common;
 
@@ -167,6 +176,48 @@ struct server_stuff {
     ptr<raft_server> raft_instance_;
 };
 
+/** Read an optional decimal benchmark setting, rejecting overflow and invalid values. */
+uint64_t read_bench_setting(const char* name, uint64_t fallback, uint64_t maximum) {
+    const char* value = std::getenv(name);
+    if (!value) {
+        return fallback;
+    }
+    if (*value < '0' || *value > '9') {
+        throw std::invalid_argument(name);
+    }
+    char* end = nullptr;
+    errno = 0;
+    const auto parsed = std::strtoull(value, &end, 10);
+    if (errno == ERANGE || *end || parsed > maximum) {
+        throw std::invalid_argument(name);
+    }
+    return parsed;
+}
+
+/** Configure the same transport scheduling, Raft streaming limits, and TLS files on every voter. */
+void configure_bench_transport(asio_service::options& options, raft_params& params) {
+    options.thread_pool_size_ = read_bench_setting("NURAFT_BENCH_NETWORK_WORKERS", 32,
+                                                   std::numeric_limits<uint32_t>::max());
+    params.max_log_gap_in_stream_ = read_bench_setting("NURAFT_BENCH_STREAM_GAP", 0,
+                                                      std::numeric_limits<int32_t>::max());
+    params.max_bytes_in_flight_in_stream_ = read_bench_setting("NURAFT_BENCH_STREAM_BYTES", 0,
+                                                              std::numeric_limits<int64_t>::max());
+    options.streaming_mode_ = params.max_log_gap_in_stream_ > 0;
+
+    const char* certificate = std::getenv("NURAFT_BENCH_TLS_CERT");
+    const char* key = std::getenv("NURAFT_BENCH_TLS_KEY");
+    const char* ca = std::getenv("NURAFT_BENCH_TLS_CA");
+    if (certificate || key || ca) {
+        if (!certificate || !*certificate || !key || !*key || !ca || !*ca) {
+            throw std::invalid_argument("Set NURAFT_BENCH_TLS_CERT, NURAFT_BENCH_TLS_KEY and NURAFT_BENCH_TLS_CA");
+        }
+        options.enable_ssl_ = true;
+        options.server_cert_file_ = certificate;
+        options.server_key_file_ = key;
+        options.root_cert_file_ = ca;
+    }
+}
+
 int init_raft(server_stuff& stuff) {
     // Create logger for this server.
     std::string log_file_name = "./srv" +
@@ -182,17 +233,25 @@ int init_raft(server_stuff& stuff) {
 
     // Start ASIO service.
     asio_service::options asio_opt;
-    asio_opt.thread_pool_size_ = 32;
+    raft_params params;
+    try {
+        configure_bench_transport(asio_opt, params);
+    } catch (const std::invalid_argument& setting) {
+        std::cerr << "Invalid benchmark setting: " << setting.what() << std::endl;
+        return -1;
+    }
     stuff.asio_svc_ = cs_new<asio_service>(asio_opt, stuff.raft_logger_);
 
     stuff.asio_listener_ =
         stuff.asio_svc_->create_rpc_listener( stuff.port_,
                                               stuff.raft_logger_ );
+    if (!stuff.asio_listener_) {
+        return -1;
+    }
     ptr<delayed_task_scheduler> scheduler = stuff.asio_svc_;
     ptr<rpc_client_factory> rpc_cli_factory = stuff.asio_svc_;
 
     // Set parameters and start Raft server.
-    raft_params params;
     params.heart_beat_interval_ = 500;
     params.election_timeout_lower_bound_ = 1000;
     params.election_timeout_upper_bound_ = 2000;
@@ -200,6 +259,9 @@ int init_raft(server_stuff& stuff) {
     params.snapshot_distance_ = 100000;
     params.client_req_timeout_ = 4000;
     params.return_method_ = raft_params::blocking;
+    _msg("transport settings: network_workers=%zu stream_gap=%d stream_bytes=%" PRId64 " tls=%d\n",
+         asio_opt.thread_pool_size_, params.max_log_gap_in_stream_, params.max_bytes_in_flight_in_stream_,
+         asio_opt.enable_ssl_);
     context* ctx = new context( stuff.smgr_,
                                 stuff.sm_,
                                 stuff.asio_listener_,
@@ -305,6 +367,7 @@ int worker_func(TestSuite::ThreadArgs* _args) {
         global_lat.addLatency("rep", timer.getTimeUs());
 
         CHK_TRUE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
         CHK_NONNULL( ret->get() );
 
         {   std::lock_guard<std::mutex> l(args->wg_lock_);
@@ -348,6 +411,14 @@ void write_latency_distribution() {
     fs.close();
 }
 
+/** Stop Raft and drain its listener before releasing the transport and logger. */
+void stop_bench_voter(server_stuff& stuff) {
+    stuff.raft_instance_->shutdown();
+    stuff.asio_listener_->stop();
+    stuff.asio_listener_->shutdown();
+    stuff.asio_svc_->stop();
+}
+
 int bench_main(const bench_config& config) {
     server_stuff stuff;
     stuff.server_id_ = config.srv_id_;
@@ -371,8 +442,10 @@ int bench_main(const bench_config& config) {
     _msg("-----\n");
 
     if (stuff.server_id_ > 1) {
-        // Follower, just sleep
+        // Followers serve replication for the requested lifetime.
         TestSuite::sleep_sec(config.duration_, "ready");
+        stop_bench_voter(stuff);
+        return 0;
     }
 
     // Leader.
@@ -380,6 +453,12 @@ int bench_main(const bench_config& config) {
     _msg("-----\n");
 
     worker_params param(config, stuff);
+#ifndef _WIN32
+    struct rusage usage_begin = {};
+    struct rusage usage_end = {};
+    const bool have_usage_begin = getrusage(RUSAGE_SELF, &usage_begin) == 0;
+#endif
+    TestSuite::Timer duration_timer(config.duration_ * 1000);
     std::vector<TestSuite::ThreadHolder> h_workers(config.num_threads_);
     for (size_t ii=0; ii<h_workers.size(); ++ii) {
         TestSuite::ThreadHolder& h_worker = h_workers[ii];
@@ -390,7 +469,6 @@ int bench_main(const bench_config& config) {
     dd.init();
     std::vector<size_t> col_width(3, 15);
     dd.setWidth(col_width);
-    TestSuite::Timer duration_timer(config.duration_ * 1000);
     while (!duration_timer.timeout()) {
         TestSuite::sleep_ms(80);
         uint64_t cur_us = duration_timer.getTimeUs();
@@ -405,11 +483,27 @@ int bench_main(const bench_config& config) {
     }
     param.stop_signal_ = true;
 
+    bool workers_succeeded = true;
     for (size_t ii=0; ii<h_workers.size(); ++ii) {
         TestSuite::ThreadHolder& tt = h_workers[ii];
         tt.join();
+        workers_succeeded = (tt.getResult() == 0) && workers_succeeded;
     }
 
+    const uint64_t elapsed_us = duration_timer.getTimeUs();
+    _msg("benchmark result: commits=%" PRIu64 " elapsed_us=%" PRIu64 " p99_us=%" PRIu64 "\n",
+         param.num_ops_done_.load(), elapsed_us, global_lat.getPercentile("rep", 99));
+#ifndef _WIN32
+    if (have_usage_begin && getrusage(RUSAGE_SELF, &usage_end) == 0) {
+        const auto user_us = (usage_end.ru_utime.tv_sec - usage_begin.ru_utime.tv_sec) * 1000000L
+                           + usage_end.ru_utime.tv_usec - usage_begin.ru_utime.tv_usec;
+        const auto system_us = (usage_end.ru_stime.tv_sec - usage_begin.ru_stime.tv_sec) * 1000000L
+                             + usage_end.ru_stime.tv_usec - usage_begin.ru_stime.tv_usec;
+        _msg("benchmark leader usage: cpu_us=%ld voluntary_switches=%ld involuntary_switches=%ld\n",
+             user_us + system_us, usage_end.ru_nvcsw - usage_begin.ru_nvcsw,
+             usage_end.ru_nivcsw - usage_begin.ru_nivcsw);
+    }
+#endif
     _msg("-----\n");
     TestSuite::_msg("%15s%10s%10s%10s%10s%10s\n",
                     "OP", "p50", "p95", "p99", "p99.9", "p99.99");
@@ -430,7 +524,8 @@ int bench_main(const bench_config& config) {
 
     write_latency_distribution();
 
-    return 0;
+    stop_bench_voter(stuff);
+    return workers_succeeded && param.num_ops_done_.load() ? 0 : -1;
 }
 
 

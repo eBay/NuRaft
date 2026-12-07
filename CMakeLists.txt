@@ -7,6 +7,7 @@ include(CTest) # automatically defines BUILD_TESTING option = ON
 option(WITH_CONAN "Use dependences provide by Conan" OFF)
 option(CODE_COVERAGE "Enable Coverage" OFF)
 option(BOOST_ASIO "Use ASIO the comes with Boost" OFF)
+option(NURAFT_USE_MSQUIC "Build the experimental MsQuic Raft RPC transport" OFF)
 option(USE_PTHREAD_EXIT "Call pthread_exit on server threads" OFF)
 option(ADDRESS_SANITIZER "Enable address sanitizer" OFF)
 option(THREAD_SANITIZER "Enable thread sanitizer" OFF)
@@ -198,6 +199,18 @@ set(LIBRARIES
     ${LIBCRYPTO}
     ${LIBBOOST_SYSTEM})
 
+if(NURAFT_USE_MSQUIC)
+    if(DISABLE_ASIO)
+        message(FATAL_ERROR "The MsQuic trial uses the existing asio_service timer scheduler")
+    endif()
+    find_package(msquic CONFIG REQUIRED)
+    add_compile_definitions(NURAFT_USE_MSQUIC)
+    list(APPEND LIBRARIES msquic::msquic)
+    set(NURAFT_QUIC_SOURCES
+        ${ROOT_SRC}/quic_rpc_transport.cxx
+        ${ROOT_SRC}/raft_rpc_wire.cxx)
+endif()
+
 # === Compiler flags ===
 option(USE_PTHREAD_EXIT "Call pthread_exit on server threads" OFF)
 
@@ -309,6 +322,7 @@ endif()
 # === Source files ===
 set(RAFT_CORE
     ${ASIO_SERVICE_SRC}
+    ${NURAFT_QUIC_SOURCES}
     ${ROOT_SRC}/buffer.cxx
     ${ROOT_SRC}/buffer_serializer.cxx
     ${ROOT_SRC}/cluster_config.cxx
