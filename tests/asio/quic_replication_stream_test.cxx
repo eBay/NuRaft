@@ -38,9 +38,9 @@ void wait_for(Predicate ready, const char* message) {
 
 /** Own a real file-TLS voter and its retained store across a disconnect and restart. */
 struct voter {
-    /** Create a voter on a dedicated fixture port, retaining its log and state manager. */
-    voter(int id, int port, bool native, bool metadata)
-        : manager(cs_new<TestMgr>(id, "localhost:" + std::to_string(port))),
+    /** Create a voter on a dedicated fixture endpoint, retaining its log and state manager. */
+    voter(int id, int port, bool native, bool metadata, std::string endpoint_host = "localhost")
+        : manager(cs_new<TestMgr>(id, endpoint_host + ":" + std::to_string(port))),
           state(cs_new<TestSm>()), port(port), native(native), metadata(metadata) {}
 
     /** Stop the listener and join transport callbacks before freeing the store. */
@@ -63,6 +63,8 @@ struct voter {
         options.quic_combine_append_frames_ = !metadata;
         options.quic_send_buffering_ = !metadata;
         if (metadata) {
+            // These voters share the localhost certificate while using different routing endpoints.
+            options.quic_tls_server_name_ = "localhost";
             /** Take the one-shot metadata only when this append is addressed to the second voter. */
             options.write_req_meta_ = [this](const asio_service_meta_cb_params& params) {
                 if (params.msg_type_ == append_entries_request && params.dst_id_ == 2 &&
@@ -174,8 +176,9 @@ void qualify_replication(bool metadata) {
     // Independent ports avoid reusing a live UDP endpoint after the first fixture drains.
     const int port = metadata ? 26331 : 26321;
     voter first(1, port, true, metadata);
-    voter second(2, port + 1, true, metadata);
-    voter legacy(3, port + 2, false, metadata);
+    // The configured certificate name must also work with an IP literal and an asynchronously resolved name.
+    voter second(2, port + 1, true, metadata, metadata ? "127.0.0.1" : "localhost");
+    voter legacy(3, port + 2, false, metadata, metadata ? "LOCALHOST" : "localhost");
 
     first.start(!metadata);
     wait_for([&] { return first.server->is_leader(); }, "Initial voter did not become leader");

@@ -34,6 +34,7 @@ limitations under the License.
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace nuraft {
@@ -269,8 +270,9 @@ class quic_rpc_engine {
 public:
     /** Construct both configurations, unwinding each successfully opened handle on an error. */
     quic_rpc_engine(const asio_service_options& options, quic_rpc_transport::deadline_scheduler schedule,
-                    ptr<logger> log)
+                    quic_rpc_transport::endpoint_resolver resolve_endpoint, ptr<logger> log)
         : options_(options), schedule_timeout_(std::move(schedule)),
+          resolve_endpoint_(std::move(resolve_endpoint)),
           replication_enabled_(options.quic_native_replication_ && options.streaming_mode_),
           metadata_profile_(options.write_resp_meta_ || options.read_resp_meta_), log_(std::move(log)) {
         require_quic(MsQuicOpen2(&api_), "MsQuicOpen2");
@@ -353,6 +355,8 @@ public:
     const asio_service_options options_;
     /** Timer scheduler remains live until stop joins MsQuic. */
     const quic_rpc_transport::deadline_scheduler schedule_timeout_;
+    /** Resolve destination hostnames independently of the expected certificate name. */
+    const quic_rpc_transport::endpoint_resolver resolve_endpoint_;
     /** Enable the append stream ALPNs when both streaming and native replication are configured. */
     const bool replication_enabled_;
     /** Require one response frame per original request when metadata hooks are installed. */
@@ -472,7 +476,7 @@ public:
         bool rejected = false;
         {
             std::lock_guard<std::mutex> hold(gate_);
-            rejected = unavailable_ || (!connection_ && !connect_locked(host, port));
+            rejected = unavailable_ || (!connection_ && !start_peer_locked(host, port));
             if (!rejected) {
                 sequence = next_request_++;
                 pending_.push_back({sequence, request, complete, std::move(frame)});
@@ -517,16 +521,99 @@ private:
         }
     }
 
-    /** Initialize the outgoing connection and its ordered stream. Caller holds gate_. */
-    bool connect_locked(const std::string& host, uint16_t port) {
+    /** Start a peer or keep its RPCs queued while resolving an independently named destination. */
+    bool start_peer_locked(const std::string& host, uint16_t port) {
+        if (resolving_) {
+            return true;
+        }
+        const auto& name = engine_->options_.quic_tls_server_name_;
+        if (name.empty() || name == host) {
+            return connect_locked(host, port);
+        }
+        // Run address setup on the ASIO scheduler. MsQuic SetParam can wait on a network worker.
+        std::lock_guard<std::mutex> admit(engine_->admission_);
+        if (engine_->stopping_) {
+            unavailable_ = true;
+            return false;
+        }
+        /** Retain pending requests even if the caller releases the peer before setup completes. */
+        auto ready = [channel = shared_from_this(), port](std::string endpoint) {
+            channel->resolved_peer(endpoint, port);
+        };
+        QUIC_ADDR address = {};
+        if (QuicAddrFromString(host.c_str(), port, &address)) {
+            /** Defer even numerical addresses so SetParam never blocks a Raft network callback. */
+            engine_->schedule_timeout_(0, [ready = std::move(ready), host]() { ready(host); });
+        } else {
+            engine_->resolve_endpoint_(host, std::move(ready));
+        }
+        resolving_ = true;
+        return true;
+    }
+
+    /** Ignore events on an unpublished connection; its setup task still owns the handle. */
+    static QUIC_STATUS QUIC_API preparing_connection_event(HQUIC, void*, QUIC_CONNECTION_EVENT*) {
+        return QUIC_STATUS_SUCCESS;
+    }
+
+    /** Set the routing address without holding any lock that a MsQuic callback may need. */
+    HQUIC prepare_address(const QUIC_ADDR& address) {
+        HQUIC connection = nullptr;
+        {
+            std::lock_guard<std::mutex> admit(engine_->admission_);
+            if (engine_->stopping_ ||
+                QUIC_FAILED(api()->ConnectionOpen(engine_->registration_, preparing_connection_event,
+                                                  nullptr, &connection))) {
+                return nullptr;
+            }
+        }
+        if (QUIC_FAILED(api()->SetParam(connection, QUIC_PARAM_CONN_REMOTE_ADDRESS, sizeof(address), &address))) {
+            api()->ConnectionClose(connection);
+            return nullptr;
+        }
+        return connection;
+    }
+
+    /** Open the connection after DNS or retire the pending callbacks outside the channel gate. */
+    void resolved_peer(const std::string& endpoint, uint16_t port) {
+        QUIC_ADDR address = {};
+        HQUIC connection = !unavailable_ && QuicAddrFromString(endpoint.c_str(), port, &address)
+            ? prepare_address(address) : nullptr;
+        std::deque<pending_rpc> failed;
+        {
+            std::lock_guard<std::mutex> hold(gate_);
+            resolving_ = false;
+            if (!unavailable_ && connection &&
+                connect_locked(engine_->options_.quic_tls_server_name_, port, &connection)) {
+                send_ready_locked();
+                return;
+            }
+            shutdown_locked();
+            if (!connection_) {
+                failed.swap(pending_);
+            }
+        }
+        if (connection) {
+            api()->ConnectionClose(connection);
+        }
+        for (auto& work : failed) {
+            complete_error(work);
+        }
+    }
+
+    /** Adopt the optional prepared handle and start TLS with the expected name. Caller holds gate_. */
+    bool connect_locked(const std::string& name, uint16_t port, HQUIC* prepared = nullptr) {
         std::lock_guard<std::mutex> admit(engine_->admission_);
         if (engine_->stopping_) {
             unavailable_ = true;
             return false;
         }
         auto connection_context = std::unique_ptr<ptr<quic_channel>>(new ptr<quic_channel>(shared_from_this()));
-        if (QUIC_FAILED(api()->ConnectionOpen(engine_->registration_, connection_event,
-                                             connection_context.get(), &connection_))) {
+        if (prepared) {
+            connection_ = std::exchange(*prepared, nullptr);
+            api()->SetCallbackHandler(connection_, reinterpret_cast<void*>(connection_event), connection_context.get());
+        } else if (QUIC_FAILED(api()->ConnectionOpen(engine_->registration_, connection_event,
+                                                    connection_context.get(), &connection_))) {
             unavailable_ = true;
             return false;
         }
@@ -538,7 +625,8 @@ private:
             unavailable_ = true;
             return false;
         }
-        const auto status = api()->ConnectionStart(connection_, engine_->client_, QUIC_ADDRESS_FAMILY_UNSPEC, host.c_str(), port);
+        const auto status = api()->ConnectionStart(connection_, engine_->client_, QUIC_ADDRESS_FAMILY_UNSPEC,
+                                                   name.c_str(), port);
         if (QUIC_FAILED(status)) {
             api()->StreamClose(stream_);
             stream_ = nullptr;
@@ -591,6 +679,9 @@ private:
 
     /** Maintain the transport FIFO, sending at most one outstanding RPC when streaming is disabled. */
     void send_ready_locked() {
+        if (!stream_) {
+            return;
+        }
         while (submitted_ < pending_.size() && (engine_->options_.streaming_mode_ || submitted_ == 0)) {
             if (!send_frame_locked(stream_, std::move(pending_[submitted_].frame))) {
                 return;
@@ -608,11 +699,24 @@ private:
 
     /** Close the peer only if the expired request remains outstanding. */
     void expire(uint64_t sequence) {
-        std::lock_guard<std::mutex> hold(gate_);
+        std::unique_lock<std::mutex> hold(gate_);
         const auto waiting = std::find_if(pending_.begin(), pending_.end(),
-                                         [sequence](const pending_rpc& request) { return request.sequence == sequence; });
-        if (waiting != pending_.end()) {
-            shutdown_locked();
+                                         [sequence](const pending_rpc& request) {
+                                             return request.sequence == sequence;
+                                         });
+        if (waiting == pending_.end()) {
+            return;
+        }
+        shutdown_locked();
+        if (connection_) {
+            return;
+        }
+        // DNS has not opened a connection to receive a shutdown completion.
+        auto failed = std::move(pending_);
+        pending_.clear();
+        hold.unlock();
+        for (auto& work : failed) {
+            complete_error(work);
         }
     }
 
@@ -1007,8 +1111,14 @@ private:
             } else if (event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE) {
                 delete owner;
                 self->retire_connection(connection);
-            } else if (event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT ||
-                       event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER) {
+            } else if (event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT) {
+                if (!self->unavailable_.exchange(true)) {
+                    const auto& l_ = self->engine_->log_;
+                    p_wn("MsQuic transport closed: status=%u code=%llu",
+                         static_cast<unsigned>(event->SHUTDOWN_INITIATED_BY_TRANSPORT.Status),
+                         static_cast<unsigned long long>(event->SHUTDOWN_INITIATED_BY_TRANSPORT.ErrorCode));
+                }
+            } else if (event->Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER) {
                 self->unavailable_ = true;
             }
         } catch (...) {
@@ -1106,6 +1216,8 @@ private:
     rpc_handler replication_completion_;
     /** Latched at transport failure or explicit shutdown. */
     std::atomic<bool> unavailable_{false};
+    /** The ASIO setup task owns the channel until it has an endpoint. Guarded by gate_. */
+    bool resolving_ = false;
     /** Suppresses new receives while an async response remains outstanding. */
     std::atomic<bool> waiting_for_response_{false};
     /** Outstanding requests in on-wire order, guarded by gate_. */
@@ -1158,7 +1270,7 @@ public:
 private:
     /** Owns the peer-facing connection for this client. */
     const ptr<quic_channel> channel_;
-    /** DNS name or numerical address passed to MsQuic and TLS validation. */
+    /** DNS name or numerical address used for routing. */
     const std::string host_;
     /** Server's configured UDP port. */
     const uint16_t port_;
@@ -1302,8 +1414,9 @@ void quic_rpc_engine::stop() {
 }
 
 quic_rpc_transport::quic_rpc_transport(const asio_service_options& options, deadline_scheduler schedule_timeout,
-                                       ptr<logger> logger)
-    : engine_(cs_new<quic_rpc_engine>(options, std::move(schedule_timeout), std::move(logger))) {}
+                                       endpoint_resolver resolve_endpoint, ptr<logger> logger)
+    : engine_(cs_new<quic_rpc_engine>(options, std::move(schedule_timeout), std::move(resolve_endpoint),
+                                    std::move(logger))) {}
 
 quic_rpc_transport::~quic_rpc_transport() { stop(); }
 

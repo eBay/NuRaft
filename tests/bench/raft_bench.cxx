@@ -300,6 +300,10 @@ void configure_bench_transport(asio_service::options& options, raft_params& para
         options.server_cert_file_ = certificate;
         options.server_key_file_ = key;
         options.root_cert_file_ = ca;
+        // Use the same certificate identity for all voters when their routing names differ.
+        if (const char* name = std::getenv("NURAFT_BENCH_TLS_SERVER_NAME")) {
+            options.quic_tls_server_name_ = name;
+        }
     }
 }
 
@@ -390,6 +394,7 @@ int init_raft(server_stuff& stuff) {
     return -1;
 }
 
+/** Wait for committed membership before a benchmark can count any writes. */
 int add_servers(server_stuff& stuff, const bench_config& config) {
     size_t num_srvs = config.endpoints_.size();
     for (size_t ii=0; ii<num_srvs; ++ii) {
@@ -420,6 +425,10 @@ int add_servers(server_stuff& stuff, const bench_config& config) {
                 _msg(" done\n");
                 break;
             }
+        }
+        if (!stuff.raft_instance_->get_srv_config(server_id_to_add)) {
+            _msg(" timed out waiting for committed membership\n");
+            return -1;
         }
     }
 
@@ -757,6 +766,7 @@ bench_config parse_config(int argc, char** argv) {
 }; // namespace raft_bench;
 using namespace raft_bench;
 
+/** Run the selected benchmark role and propagate setup failures to the harness. */
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -764,9 +774,13 @@ int main(int argc, char** argv) {
 
     ts.options.printTestMessage = true;
 
-    ts.doTest("bench main", bench_main, config);
-
-    return 0;
+    int result = 0;
+    /** Keep TestSuite's diagnostics while giving the caller the actual setup result. */
+    ts.doTest("bench main", [&result](const bench_config& settings) {
+        result = bench_main(settings);
+        return result;
+    }, config);
+    return result ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 

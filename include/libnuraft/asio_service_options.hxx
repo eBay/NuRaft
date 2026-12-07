@@ -337,6 +337,13 @@ struct asio_service_options {
     /** Apply compatible append frames from one MsQuic receive event as a single Raft batch. */
     bool quic_combine_append_frames_ = false;
 
+    /**
+     * Expected TLS certificate name for MsQuic peers with a shared service identity.
+     * The Raft endpoint still selects the destination address and port. If empty,
+     * MsQuic verifies the endpoint's name or address against the certificate.
+     */
+    std::string quic_tls_server_name_;
+
 };
 
 }

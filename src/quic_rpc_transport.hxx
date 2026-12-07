@@ -45,9 +45,14 @@ public:
     /** Enqueue a one-shot timeout that is canceled by scheduler shutdown. */
     using deadline_scheduler = std::function<void(uint64_t, std::function<void()>)>;
 
+    /** Deliver a numerical destination address, or an empty string on resolution failure. */
+    using address_result = std::function<void(std::string)>;
+    /** Resolve a peer hostname asynchronously; completion must never run inside submission. */
+    using endpoint_resolver = std::function<void(const std::string&, address_result)>;
+
     /** Open one MsQuic registration with separate client and server TLS configurations. */
     quic_rpc_transport(const asio_service_options& options, deadline_scheduler schedule_timeout,
-                       ptr<logger> logger);
+                       endpoint_resolver resolve_endpoint, ptr<logger> logger);
     /** Stop the registration and wait for listeners, connections, and stream callbacks. */
     ~quic_rpc_transport();
 

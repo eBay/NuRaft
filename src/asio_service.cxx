@@ -2189,7 +2189,25 @@ asio_service_impl::asio_service_impl(const asio_service::options& opt,
                 }
             });
         };
-        quic_transport_.reset(new quic_rpc_transport(opt, std::move(deadline), l_));
+        // Resolve a routing hostname separately when it differs from the configured TLS identity.
+        auto resolve = [this](const std::string& host, quic_rpc_transport::address_result complete) {
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(get_io_svc());
+            // Keep the resolver alive until it can return an address or a failure to the waiting channel.
+            resolver->async_resolve(host, "0",
+                [resolver, complete = std::move(complete)](
+                    const ERROR_CODE& error, asio::ip::tcp::resolver::results_type results) {
+                    std::string address;
+                    if (!error && results.begin() != results.end()) {
+                        try {
+                            address = results.begin()->endpoint().address().to_string();
+                        } catch (const std::exception&) {
+                            address.clear();
+                        }
+                    }
+                    complete(std::move(address));
+                });
+        };
+        quic_transport_.reset(new quic_rpc_transport(opt, std::move(deadline), std::move(resolve), l_));
         p_in("using MsQuic for NuRaft RPC");
     }
     const bool use_asio_tls = my_opt_.enable_ssl_ && !quic_transport_;

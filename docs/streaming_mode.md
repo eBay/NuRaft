@@ -78,6 +78,15 @@ Applications can attach stateful request metadata, so the transport selects the
 append route before invoking that hook and releases the channel lock while the
 hook runs.
 
+When replicas use a shared TLS certificate, set
+`asio_service_options::quic_tls_server_name_` to the expected certificate name.
+The Raft endpoint still selects the destination and port. A separate routing
+hostname is resolved asynchronously at connection setup. Address setup runs
+outside the Raft workers and channel locks because the MsQuic connection
+parameter call can wait on a worker. MsQuic verifies both the configured name
+and the certificate chain. If the option is empty, the Raft endpoint provides
+the expected certificate name or IP address.
+
 `raft_params::min_streaming_batch_entries_` lets an active pipeline combine
 small batches while a follower already has data in flight. The idle path sends
 immediately, and the final acknowledgement triggers pending writes even if they
@@ -93,6 +102,8 @@ the transport retains the frame until MsQuic returns it after acknowledgement.
 
 For `raft_bench`, set `NURAFT_BENCH_NATIVE_STREAM=1` for the second stream and
 `NURAFT_BENCH_MIN_STREAM_BATCH` for the batching trial.
+`NURAFT_BENCH_TLS_SERVER_NAME` sets the certificate name independently from
+the voter endpoints. The benchmark requires committed membership before writes.
 `NURAFT_BENCH_COMBINE_APPEND_FRAMES=1` combines follower batches and
 `NURAFT_BENCH_QUIC_SEND_BUFFERING=0` selects unbuffered sends. Set
 `NURAFT_BENCH_REPLICATION_STATS=1` to record batch sizes and response counts.
