@@ -69,6 +69,15 @@ the commit index from the voter quorum. Elections, snapshots and other control
 messages continue to use the RPC stream. A rejected batch returns to RPC repair.
 A term change or broken connection starts with a fresh prefix probe.
 
+The two streams share a QUIC connection and its processing thread. The follower
+can still wait for its local Raft log to become durable before returning a
+successful append response. The native pipeline reduces work associated with
+tracking RPC completions. Batching remains important on fast links because
+each append still pays for decoding, log-store work, and an acknowledgement.
+Applications can attach stateful request metadata, so the transport selects the
+append route before invoking that hook and releases the channel lock while the
+hook runs.
+
 `raft_params::min_streaming_batch_entries_` lets an active pipeline combine
 small batches while a follower already has data in flight. The idle path sends
 immediately, and the final acknowledgement triggers pending writes even if they
