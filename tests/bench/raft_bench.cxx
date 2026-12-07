@@ -264,6 +264,16 @@ void configure_bench_transport(asio_service::options& options, raft_params& para
     options.quic_native_replication_ = read_bench_setting("NURAFT_BENCH_NATIVE_STREAM", 0, 1) != 0;
     options.quic_send_buffering_ = read_bench_setting("NURAFT_BENCH_QUIC_SEND_BUFFERING", 1, 1) != 0;
     options.quic_combine_append_frames_ = read_bench_setting("NURAFT_BENCH_COMBINE_APPEND_FRAMES", 0, 1) != 0;
+    const auto metadata_bytes = read_bench_setting("NURAFT_BENCH_REQUEST_METADATA_BYTES", 0, 64 * 1024);
+    if (metadata_bytes) {
+        const std::string request_metadata(metadata_bytes, 'm');
+        /** Include a fixed metadata payload without time spent in an application authenticator. */
+        options.write_req_meta_ = [request_metadata](const asio_service::meta_cb_params&) { return request_metadata; };
+        /** Require the complete request metadata after decoding on the peer. */
+        options.read_req_meta_ = [request_metadata](const asio_service::meta_cb_params&, const std::string& data) {
+            return data == request_metadata;
+        };
+    }
     if (std::getenv("NURAFT_BENCH_EMPTY_RESPONSE_METADATA")) {
         /** Exercise response metadata dispatch with the empty steady-state payload. */
         options.write_resp_meta_ = [](const asio_service::meta_cb_params&) { return std::string{}; };
@@ -333,9 +343,10 @@ int init_raft(server_stuff& stuff) {
          asio_opt.thread_pool_size_, params.max_log_gap_in_stream_, params.max_bytes_in_flight_in_stream_,
          asio_opt.enable_ssl_);
     _msg("benchmark replication settings: minimum_stream_batch=%u native_stream=%d send_buffering=%d "
-         "combine_frames=%d background_appends=%d\n",
+         "combine_frames=%d background_appends=%d request_metadata_bytes=%" PRIu64 "\n",
          params.min_streaming_batch_entries_, asio_opt.quic_native_replication_, asio_opt.quic_send_buffering_,
-         asio_opt.quic_combine_append_frames_, params.use_bg_thread_for_urgent_commit_);
+         asio_opt.quic_combine_append_frames_, params.use_bg_thread_for_urgent_commit_,
+         read_bench_setting("NURAFT_BENCH_REQUEST_METADATA_BYTES", 0, 64 * 1024));
     context* ctx = new context( stuff.smgr_,
                                 stuff.sm_,
                                 stuff.asio_listener_,
