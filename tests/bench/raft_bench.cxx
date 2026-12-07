@@ -259,6 +259,7 @@ void configure_bench_transport(asio_service::options& options, raft_params& para
                                                               std::numeric_limits<int64_t>::max());
     params.min_streaming_batch_entries_ = read_bench_setting("NURAFT_BENCH_MIN_STREAM_BATCH", 0,
                                                               std::numeric_limits<uint32_t>::max());
+    params.use_bg_thread_for_urgent_commit_ = read_bench_setting("NURAFT_BENCH_BACKGROUND_APPENDS", 1, 1) != 0;
     options.streaming_mode_ = params.max_log_gap_in_stream_ > 0;
     options.quic_native_replication_ = read_bench_setting("NURAFT_BENCH_NATIVE_STREAM", 0, 1) != 0;
     options.quic_send_buffering_ = read_bench_setting("NURAFT_BENCH_QUIC_SEND_BUFFERING", 1, 1) != 0;
@@ -332,9 +333,9 @@ int init_raft(server_stuff& stuff) {
          asio_opt.thread_pool_size_, params.max_log_gap_in_stream_, params.max_bytes_in_flight_in_stream_,
          asio_opt.enable_ssl_);
     _msg("benchmark replication settings: minimum_stream_batch=%u native_stream=%d send_buffering=%d "
-         "combine_frames=%d\n",
+         "combine_frames=%d background_appends=%d\n",
          params.min_streaming_batch_entries_, asio_opt.quic_native_replication_, asio_opt.quic_send_buffering_,
-         asio_opt.quic_combine_append_frames_);
+         asio_opt.quic_combine_append_frames_, params.use_bg_thread_for_urgent_commit_);
     context* ctx = new context( stuff.smgr_,
                                 stuff.sm_,
                                 stuff.asio_listener_,
@@ -671,6 +672,7 @@ void usage(int argc, char** argv) {
     exit(0);
 }
 
+/** Validate limits and derive the leader or follower configuration from the command line. */
 bench_config parse_config(int argc, char** argv) {
     // 0      1           2          3
     // <exec> <server ID> <endpoint> <duration>
@@ -708,10 +710,12 @@ bench_config parse_config(int argc, char** argv) {
         exit(0);
     }
 
+    // At 12 ms RTT, measuring 30,000 commits/s requires more than 360 synchronous clients.
+    constexpr size_t max_bench_threads = 1024;
     size_t num_threads = atoi( argv[5] );
-    if (num_threads < 1 || num_threads > 128) {
-        std::cout << "valid thread number range: 1 - 128." << std::endl;
-        exit(0);
+    if (num_threads < 1 || num_threads > max_bench_threads) {
+        std::cout << "valid thread number range: 1 - " << max_bench_threads << '.' << std::endl;
+        exit(EXIT_FAILURE);
     }
 
     size_t payload_size = atoi( argv[6] );
