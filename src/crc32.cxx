@@ -329,28 +329,18 @@ uint32_t crc32_1(const void* data, size_t len, uint32_t prev_value) {
     return ~crc;
 }
 
+/** Extend the checksum over arbitrary wire-byte alignment on supported little-endian hosts. */
 uint32_t crc32_8(const void* data, size_t len, uint32_t prev_value) {
-    uint32_t* cur = (uint32_t*)data;
+    auto* cur = static_cast<const uint8_t*>(data);
     uint32_t crc = ~prev_value;
 
     while (len >= 8) {
-#if 0
-        // Disabled big-endian platform.
-        // #ifdef _BIG_ENDIAN
-        uint32_t one = *cur++ ^ bitswap32(crc);
-        uint32_t two = *cur++;
-        crc =
-            crc_lookup[7][(one>>24) & 0xFF] ^
-            crc_lookup[6][(one>>16) & 0xFF] ^
-            crc_lookup[5][(one>> 8) & 0xFF] ^
-            crc_lookup[4][(one    ) & 0xFF] ^
-            crc_lookup[3][(two>>24) & 0xFF] ^
-            crc_lookup[2][(two>>16) & 0xFF] ^
-            crc_lookup[1][(two>> 8) & 0xFF] ^
-            crc_lookup[0][(two    ) & 0xFF];
-#else
-        uint32_t one = *cur++ ^ crc;
-        uint32_t two = *cur++;
+        // A frame can begin inside a QUIC receive buffer at any byte offset.
+        uint32_t words[2];
+        memcpy(words, cur, sizeof(words));
+        cur += sizeof(words);
+        const uint32_t one = words[0] ^ crc;
+        const uint32_t two = words[1];
         crc =
             crc_lookup[7][(one    ) & 0xFF] ^
             crc_lookup[6][(one>> 8) & 0xFF] ^
@@ -360,13 +350,11 @@ uint32_t crc32_8(const void* data, size_t len, uint32_t prev_value) {
             crc_lookup[2][(two>> 8) & 0xFF] ^
             crc_lookup[1][(two>>16) & 0xFF] ^
             crc_lookup[0][(two>>24) & 0xFF];
-#endif
         len -= 8;
     }
 
-    unsigned char *cur_byte = (unsigned char*) cur;
     while (len--) {
-        crc = (crc >> 8) ^ crc_lookup[0][(crc & 0xFF) ^ *cur_byte++];
+        crc = (crc >> 8) ^ crc_lookup[0][(crc & 0xFF) ^ *cur++];
     }
 
     return ~crc;
