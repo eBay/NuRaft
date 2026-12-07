@@ -50,8 +50,8 @@ struct voter {
         }
     }
 
-    /** Launch or reopen the voter with the same state and a fresh transport generation. */
-    void start() {
+    /** Launch or reopen the voter, optionally keeping append probes on the RPC path. */
+    void start(bool pipeline_enabled = true) {
         asio_service::options options;
         options.enable_ssl_ = true;
         options.server_cert_file_ = "cert.pem";
@@ -63,6 +63,21 @@ struct voter {
         options.quic_combine_append_frames_ = !metadata;
         options.quic_send_buffering_ = !metadata;
         if (metadata) {
+            /** Take the one-shot metadata only when this append is addressed to the second voter. */
+            options.write_req_meta_ = [this](const asio_service_meta_cb_params& params) {
+                if (params.msg_type_ == append_entries_request && params.dst_id_ == 2 &&
+                    send_request_marker.exchange(false, std::memory_order_acq_rel)) {
+                    return std::string("one-shot");
+                }
+                return std::string{};
+            };
+            /** Confirm that the single-use marker survived admission to the selected transport. */
+            options.read_req_meta_ = [this](const asio_service_meta_cb_params&, const std::string& data) {
+                if (data == "one-shot") {
+                    received_request_marker.store(true, std::memory_order_release);
+                }
+                return data.empty() || data == "one-shot";
+            };
             /** Encode the original request identity, including the exact data batch size. */
             options.write_resp_meta_ = [](const asio_service_meta_cb_params& params) {
                 return response_metadata(params);
@@ -84,7 +99,7 @@ struct voter {
         params.client_req_timeout_ = 6000;
         params.return_method_ = raft_params::async_handler;
         params.parallel_log_appending_ = true;
-        params.max_log_gap_in_stream_ = 128;
+        params.max_log_gap_in_stream_ = pipeline_enabled ? 128 : 0;
         params.max_bytes_in_flight_in_stream_ = 4 * 1024 * 1024;
         params.min_streaming_batch_entries_ = 8;
         server = launcher.init(state, manager, nullptr, port, options, params);
@@ -113,6 +128,10 @@ struct voter {
     const bool native;
     /** Whether to require the per-request response metadata protocol. */
     const bool metadata;
+    /** Mark the next append to voter two with application metadata that can only be serialized once. */
+    std::atomic<bool> send_request_marker{false};
+    /** Remember the arrival of the one-shot marker even after the following appends have completed. */
+    std::atomic<bool> received_request_marker{false};
     /** Number of append-data responses accepted by the original-request metadata verifier. */
     std::atomic<uint64_t> valid_metadata{0};
     /** Join the server, RPC listener and MsQuic service on shutdown. */
@@ -158,7 +177,7 @@ void qualify_replication(bool metadata) {
     voter second(2, port + 1, true, metadata);
     voter legacy(3, port + 2, false, metadata);
 
-    first.start();
+    first.start(!metadata);
     wait_for([&] { return first.server->is_leader(); }, "Initial voter did not become leader");
     const auto streams_before = quic_replication_streams_used();
     for (auto* replica : {&second, &legacy}) {
@@ -168,9 +187,28 @@ void qualify_replication(bool metadata) {
         wait_for([&] { return bool(first.server->get_srv_config(replica->manager->server_id())); },
                  "Voter membership did not commit");
     }
+    if (metadata) {
+        // Establish the negotiated connection while Raft still sends ordinary append probes.
+        auto initial = write_burst(first, 500);
+        verify_caught_up(first, second, initial);
+        first.send_request_marker.store(true, std::memory_order_release);
+        auto marked = write_burst(first, 600);
+        verify_caught_up(first, second, marked);
+        require(second.received_request_marker.load(std::memory_order_acquire),
+                "Fallback discarded one-shot request metadata");
+        auto params = first.server->get_current_params();
+        params.max_log_gap_in_stream_ = 128;
+        first.server->update_params(params);
+        // Complete another RPC prefix probe so the next burst can use the newly enabled stream.
+        auto probed = write_burst(first, 700);
+        verify_caught_up(first, second, probed);
+    }
+
     auto committed = write_burst(first, 1000);
     verify_caught_up(first, second, committed);
     verify_caught_up(first, legacy, committed);
+    wait_for([&] { return quic_replication_streams_used() > streams_before; },
+             "The compatible peer did not use the append stream");
     require(quic_replication_streams_used() == streams_before + 1,
             "The compatible peer did not use the append stream or the RPC peer received one");
     if (metadata) {

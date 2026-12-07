@@ -414,8 +414,10 @@ public:
         if (replication_mode_ == replication_mode::rpc) {
             return false;
         }
-        auto frame = raft_rpc_wire::encode_request(*request, engine_->options_);
-        std::lock_guard<std::mutex> hold(gate_);
+        const auto& options = engine_->options_;
+        // A request hook may consume a one-shot broadcast. Choose its transport first.
+        auto frame = options.write_req_meta_ ? nullptr : raft_rpc_wire::encode_request(*request, options);
+        std::unique_lock<std::mutex> hold(gate_);
         if (unavailable_ || replication_refused_) {
             return false;
         }
@@ -438,6 +440,22 @@ public:
             // Drive recovery through a fresh RPC prefix probe after a leadership change.
             shutdown_locked();
             return true;
+        }
+        if (!frame) {
+            // Application callbacks may reenter Raft. Keep them outside the channel gate.
+            hold.unlock();
+            try {
+                frame = raft_rpc_wire::encode_request(*request, options);
+            } catch (...) {
+                shutdown();
+                throw;
+            }
+            hold.lock();
+            if (unavailable_ || replication_refused_ || !replication_stream_) {
+                // This frame already consumed its callback. Resume through normal connection failure handling.
+                shutdown_locked();
+                return true;
+            }
         }
         const auto next_index = request->get_last_log_idx() + request->log_entries().size() + 1;
         auto metadata_request = engine_->options_.read_resp_meta_ ? request : nullptr;
