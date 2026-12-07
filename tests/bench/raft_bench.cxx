@@ -253,6 +253,11 @@ uint64_t read_bench_setting(const char* name, uint64_t fallback, uint64_t maximu
 void configure_bench_transport(asio_service::options& options, raft_params& params) {
     options.thread_pool_size_ = read_bench_setting("NURAFT_BENCH_NETWORK_WORKERS", 32,
                                                    std::numeric_limits<uint32_t>::max());
+    params.max_append_size_ = read_bench_setting("NURAFT_BENCH_MAX_APPEND_SIZE", params.max_append_size_,
+                                                 std::numeric_limits<int32_t>::max());
+    if (!params.max_append_size_) {
+        throw std::invalid_argument("NURAFT_BENCH_MAX_APPEND_SIZE must be positive");
+    }
     params.max_log_gap_in_stream_ = read_bench_setting("NURAFT_BENCH_STREAM_GAP", 0,
                                                       std::numeric_limits<int32_t>::max());
     params.max_bytes_in_flight_in_stream_ = read_bench_setting("NURAFT_BENCH_STREAM_BYTES", 0,
@@ -339,9 +344,10 @@ int init_raft(server_stuff& stuff) {
     params.snapshot_distance_ = 100000;
     params.client_req_timeout_ = 4000;
     params.return_method_ = raft_params::blocking;
-    _msg("transport settings: network_workers=%zu stream_gap=%d stream_bytes=%" PRId64 " tls=%d\n",
+    _msg("transport settings: network_workers=%zu stream_gap=%d stream_bytes=%" PRId64 " tls=%d "
+         "max_append_entries=%d\n",
          asio_opt.thread_pool_size_, params.max_log_gap_in_stream_, params.max_bytes_in_flight_in_stream_,
-         asio_opt.enable_ssl_);
+         asio_opt.enable_ssl_, params.max_append_size_);
     _msg("benchmark replication settings: minimum_stream_batch=%u native_stream=%d send_buffering=%d "
          "combine_frames=%d background_appends=%d request_metadata_bytes=%" PRIu64 "\n",
          params.min_streaming_batch_entries_, asio_opt.quic_native_replication_, asio_opt.quic_send_buffering_,
