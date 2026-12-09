@@ -55,10 +55,19 @@ limitations under the License.
 #endif
 
 #include <atomic>
+#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <list>
+#include <mutex>
 #include <thread>
+
+#if defined(__APPLE__)
+    #include <mach/thread_info.h>
+    #include <pthread.h>
+#elif defined(__linux__)
+    #include <pthread.h>
+#endif
 
 
 //#define SSL_LIBRARY_NOT_FOUND (1)
@@ -238,6 +247,52 @@ public:
     }
 };
 
+/** Set this thread's diagnostic name using the native OS limit and pthread signature. */
+static int set_current_thread_name(const char* name) noexcept {
+#if defined(__APPLE__)
+    char short_name[MAXTHREADNAMESIZE];
+    std::snprintf(short_name, sizeof(short_name), "%s", name);
+    return pthread_setname_np(short_name);
+#elif defined(__linux__)
+    char short_name[16];
+    std::snprintf(short_name, sizeof(short_name), "%s", name);
+    return pthread_setname_np(pthread_self(), short_name);
+#else
+    (void)name;
+    return 0;
+#endif
+}
+
+#ifdef __linux__
+/**
+ * Give the lazily created Asio resolver thread its own Linux task name.
+ * A new pthread inherits the caller's name. Rename only the current thread
+ * during the first submission, then restore it even if submission throws.
+ * macOS initializes a new pthread with an empty name.
+ */
+class resolver_thread_name_scope {
+public:
+    /** Save this thread's name before giving it the resolver's inherited name. */
+    resolver_thread_name_scope() {
+        renamed_ = pthread_getname_np(pthread_self(), original_, sizeof(original_)) == 0 &&
+                   set_current_thread_name("nuraft_dns") == 0;
+    }
+
+    /** Restore the name on the same thread when the resolver submission returns. */
+    ~resolver_thread_name_scope() {
+        if (renamed_) {
+            set_current_thread_name(original_);
+        }
+    }
+
+private:
+    /** Linux task name saved for restoration, including its terminating byte. */
+    char original_[16] = {};
+    /** True when the destructor must restore the saved name. */
+    bool renamed_ = false;
+};
+#endif
+
 // asio service implementation
 class asio_service_impl {
 public:
@@ -253,6 +308,25 @@ public:
         return *io_svc_;
     }
     uint64_t assign_client_id() { return client_id_counter_.fetch_add(1); }
+
+    /** Submit a resolution and name the resolver thread on its first lazy launch. */
+    template<typename Submit>
+    void submit_resolve(Submit&& submit) {
+#ifdef __linux__
+        bool submitted_here = false;
+        // Only the first concurrent submitter can launch the resolver for this
+        // service. A failed first submission leaves the next one free to retry.
+        std::call_once(resolver_name_once_, [&] {
+            resolver_thread_name_scope name;
+            submit();
+            submitted_here = true;
+        });
+        if (submitted_here) {
+            return;
+        }
+#endif
+        submit();
+    }
 
     // `true` if the SSL context given by the provider is used.
     // Providers are ignored if this build does not support them.
@@ -294,6 +368,10 @@ private:
     asio_service::options my_opt_;
     asio::steady_timer asio_timer_;
     std::atomic<uint64_t> client_id_counter_;
+#ifdef __linux__
+    /** Serializes the one-time resolver naming step across client connections. */
+    std::once_flag resolver_name_once_;
+#endif
     ptr<logger> l_;
     friend asio_service;
 };
@@ -1552,6 +1630,7 @@ public:
                    use_strand_ ? &ssl_strand_ : nullptr );
     }
 private:
+    /** Resolve the peer endpoint asynchronously, retaining the RPC until connect or resolution failure. */
     void execute_resolver(ptr<asio_rpc_client> self,
                           ptr<req_msg> req,
                           const std::string& host,
@@ -1559,12 +1638,8 @@ private:
                           rpc_handler when_done,
                           uint64_t send_timeout_ms) {
 
-        resolver_.async_resolve
-        (
-            host,
-            port,
-            asio::ip::tcp::resolver::flags::all_matching,
-            [self, this, req, when_done, host, port, send_timeout_ms](
+        // Connect once resolution completes, or deliver the existing RPC error.
+        auto resolved = [self, this, req, when_done, host, port, send_timeout_ms](
                 const std::error_code& err,
                 asio::ip::tcp::resolver::results_type endpoints ) -> void
         {
@@ -1596,7 +1671,13 @@ private:
                                                     err.message().c_str() );
                 handle_error(req, err_msg, when_done);
             }
-        } );
+        };
+        // Asio starts its resolver thread during async_resolve without running
+        // the user's completion inline. No DNS operation or extra thread is added.
+        impl_->submit_resolve([&] {
+            resolver_.async_resolve(host, port, asio::ip::tcp::resolver::flags::all_matching,
+                                    std::move(resolved));
+        });
     }
 
     void set_busy_flag(bool to) {
@@ -2273,11 +2354,7 @@ std::string asio_service_impl::get_password
 void asio_service_impl::worker_entry() {
     uint32_t worker_id = worker_id_.fetch_add(1);
     std::string thread_name = "nuraft_w_" + std::to_string(worker_id);
-#ifdef __linux__
-    pthread_setname_np(pthread_self(), thread_name.c_str());
-#elif __APPLE__
-    pthread_setname_np(thread_name.c_str());
-#endif
+    set_current_thread_name(thread_name.c_str());
 
     p_in("spawned asio worker thread %s, current threads: %u",
          thread_name.c_str(),
