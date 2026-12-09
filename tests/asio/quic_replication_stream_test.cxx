@@ -59,7 +59,9 @@ struct voter {
         options.root_cert_file_ = "cert.pem";
         options.thread_pool_size_ = 2;
         options.streaming_mode_ = true;
-        options.quic_native_replication_ = native;
+        if (!native) {
+            options.quic_native_replication_ = false;
+        }
         options.quic_combine_append_frames_ = !metadata;
         options.quic_send_buffering_ = !metadata;
         if (metadata) {
@@ -126,7 +128,7 @@ struct voter {
     const ptr<TestSm> state;
     /** Private listener port used by this voter. */
     const int port;
-    /** Whether to advertise the opt-in append-stream protocol. */
+    /** Whether to use the package's stream policy or explicitly opt out. */
     const bool native;
     /** Whether to require the per-request response metadata protocol. */
     const bool metadata;
@@ -171,7 +173,7 @@ void verify_caught_up(voter& source, voter& replica, ulong committed) {
     require(source.state->isSame(*replica.state), "Follower application data differs");
 }
 
-/** Exercise negotiated streaming, a mixed-version follower, flush gating, restart and leadership change. */
+/** Verify the package's stream policy, RPC fallback, follower durability, and leadership change. */
 void qualify_replication(bool metadata) {
     // Independent ports avoid reusing a live UDP endpoint after the first fixture drains.
     const int port = metadata ? 26331 : 26321;
@@ -210,10 +212,13 @@ void qualify_replication(bool metadata) {
     auto committed = write_burst(first, 1000);
     verify_caught_up(first, second, committed);
     verify_caught_up(first, legacy, committed);
-    wait_for([&] { return quic_replication_streams_used() > streams_before; },
-             "The compatible peer did not use the append stream");
-    require(quic_replication_streams_used() == streams_before + 1,
-            "The compatible peer did not use the append stream or the RPC peer received one");
+    if (NURAFT_MSQUIC_NATIVE_STREAMING) {
+        wait_for([&] { return quic_replication_streams_used() == streams_before + 1; },
+                 "Expected one append stream to the compatible peer");
+    } else {
+        require(quic_replication_streams_used() == streams_before,
+                "The MsQuic RPC package unexpectedly used an append stream");
+    }
     if (metadata) {
         require(first.valid_metadata.load() > 0, "Append metadata was never verified");
     }
@@ -245,8 +250,13 @@ void qualify_replication(bool metadata) {
     committed = write_burst(second, 4000);
     verify_caught_up(second, first, committed);
     verify_caught_up(second, legacy, committed);
-    require(quic_replication_streams_used() >= streams_before + 2,
-            "The new leader did not create a fresh replication stream");
+    if (NURAFT_MSQUIC_NATIVE_STREAMING) {
+        require(quic_replication_streams_used() >= streams_before + 2,
+                "The new leader did not create a fresh replication stream");
+    } else {
+        require(quic_replication_streams_used() == streams_before,
+                "The new leader unexpectedly used an append stream in the MsQuic RPC package");
+    }
 }
 
 }

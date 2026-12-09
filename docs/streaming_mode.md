@@ -52,10 +52,12 @@ If a replica goes offline, streaming to that replica will be disabled to avoid w
 Dedicated MsQuic append stream
 -----------------------------
 
-The MsQuic build can negotiate a second bidirectional stream for the Raft append
-pipeline. Set `asio_service_options::quic_native_replication_` alongside the
-existing TLS and streaming settings on both peers. A peer using the older
-transport negotiates the existing RPC protocol. With response metadata callbacks,
+Build with Conan `transport=msquic-native-streaming` to negotiate a second
+bidirectional stream for the Raft append pipeline. Both peers need file-based
+TLS and the existing Raft streaming settings. The `msquic-rpc` build supports
+RPC pipelining on the original stream. In a native-streaming build, set
+`asio_service_options::quic_native_replication_ = false` to opt out per service.
+Peers without native streaming negotiate the existing RPC protocol. With response metadata callbacks,
 the append stream carries a response with the original request identity for each
 callback. The receiver can retire multiple finished appends when the responses
 arrive in the same receive event.
@@ -100,8 +102,10 @@ processing when the peer requires response metadata or has a request verifier.
 `quic_send_buffering_` lets MsQuic copy outbound frames by default. When disabled,
 the transport retains the frame until MsQuic returns it after acknowledgement.
 
-For `raft_bench`, set `NURAFT_BENCH_NATIVE_STREAM=1` for the second stream and
-`NURAFT_BENCH_MIN_STREAM_BATCH` for the batching trial.
+For `raft_bench`, the native-streaming build offers the second stream by
+default with Raft streaming enabled. Set `NURAFT_BENCH_NATIVE_STREAM=0` to
+compare RPC on the same build and `NURAFT_BENCH_MIN_STREAM_BATCH` to change the
+minimum batch size.
 `NURAFT_BENCH_TLS_SERVER_NAME` sets the certificate name independently from
 the voter endpoints. The benchmark requires committed membership before writes.
 `NURAFT_BENCH_COMBINE_APPEND_FRAMES=1` combines follower batches and

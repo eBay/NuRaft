@@ -8,13 +8,22 @@ option(WITH_CONAN "Use dependences provide by Conan" OFF)
 option(CODE_COVERAGE "Enable Coverage" OFF)
 option(BOOST_ASIO "Use ASIO the comes with Boost" OFF)
 option(NURAFT_USE_MSQUIC "Build the experimental MsQuic Raft RPC transport" OFF)
+option(NURAFT_MSQUIC_NATIVE_STREAMING "Enable negotiation of a dedicated MsQuic append stream" OFF)
+if(NURAFT_MSQUIC_NATIVE_STREAMING AND NOT NURAFT_USE_MSQUIC)
+    message(FATAL_ERROR "NURAFT_MSQUIC_NATIVE_STREAMING requires NURAFT_USE_MSQUIC")
+endif()
 option(USE_PTHREAD_EXIT "Call pthread_exit on server threads" OFF)
 option(ADDRESS_SANITIZER "Enable address sanitizer" OFF)
 option(THREAD_SANITIZER "Enable thread sanitizer" OFF)
 option(BUILD_EXAMPLES "Build examples" ON)
 
 if(NOT CMAKE_CXX_STANDARD)
-    set(CMAKE_CXX_STANDARD 11)
+    # MsQuic callbacks capture ownership of asynchronous connection setup state.
+    if(NURAFT_USE_MSQUIC)
+        set(CMAKE_CXX_STANDARD 14)
+    else()
+        set(CMAKE_CXX_STANDARD 11)
+    endif()
 endif()
 message(STATUS "C++ Standard: " ${CMAKE_CXX_STANDARD})
 
@@ -204,7 +213,9 @@ if(NURAFT_USE_MSQUIC)
         message(FATAL_ERROR "The MsQuic trial uses the existing asio_service timer scheduler")
     endif()
     find_package(msquic CONFIG REQUIRED)
-    add_compile_definitions(NURAFT_USE_MSQUIC)
+    add_compile_definitions(
+        NURAFT_USE_MSQUIC
+        NURAFT_MSQUIC_NATIVE_STREAMING=$<BOOL:${NURAFT_MSQUIC_NATIVE_STREAMING}>)
     list(APPEND LIBRARIES msquic::msquic)
     set(NURAFT_QUIC_SOURCES
         ${ROOT_SRC}/quic_rpc_transport.cxx

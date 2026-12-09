@@ -24,8 +24,8 @@ class NuRaftConan(ConanFile):
         "fPIC": [True, False],                
         "coverage": [True, False], 
         "boost_asio":[True, False],
-        # Add the experimental MsQuic transport to the existing service API.
-        "msquic": [True, False],
+        # Select the peer transport and whether it can negotiate a dedicated append stream.
+        "transport": ["asio", "msquic-rpc", "msquic-native-streaming"],
         "build_tests": [True, False],
         "build_examples": [True, False]
     }
@@ -34,7 +34,7 @@ class NuRaftConan(ConanFile):
         "fPIC": True, 
         "coverage": False, 
         "boost_asio": True, 
-        "msquic": False,
+        "transport": "asio",
         "build_tests": True, 
         "build_examples":True
     }
@@ -72,14 +72,14 @@ class NuRaftConan(ConanFile):
             self.options.rm_safe("fPIC")
 
     def requirements(self):
-        """Resolve the ASIO scheduler and, when selected, the MsQuic RPC backend."""
+        """Resolve the ASIO scheduler and the dependency shared by both MsQuic modes."""
         if self.options.boost_asio:
             self.requires("boost/[>=1.8.0]")
         else:
             self.requires("asio/[>=1.22.0]")
 
         self.requires("openssl/[>=1 <4]")
-        if self.options.msquic:
+        if self.options.transport != "asio":
             self.requires("msquic/2.6.4")
 
     def _computeCommitHash(self):
@@ -112,7 +112,8 @@ class NuRaftConan(ConanFile):
 
         tc.variables["CODE_COVERAGE"] = self.options.coverage
         tc.variables["BOOST_ASIO"] = self.options.boost_asio
-        tc.variables["NURAFT_USE_MSQUIC"] = self.options.msquic
+        tc.variables["NURAFT_USE_MSQUIC"] = self.options.transport != "asio"
+        tc.variables["NURAFT_MSQUIC_NATIVE_STREAMING"] = self.options.transport == "msquic-native-streaming"
         tc.variables["BUILD_TESTING"] = self.options.build_tests
         tc.variables["BUILD_EXAMPLES"] = self.options.build_examples
         tc.variables["ENABLE_RAFT_STATS"] = True

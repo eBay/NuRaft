@@ -24,7 +24,7 @@ limitations under the License.
 #include "raft_server.hxx"
 #include "tracer.hxx"
 
-#ifdef NURAFT_USE_MSQUIC
+#if NURAFT_MSQUIC_NATIVE_STREAMING
 #include "quic_rpc_transport.hxx"
 #endif
 
@@ -67,7 +67,8 @@ void peer::send_req( ptr<peer> myself,
         for (auto& entry: req->log_entries()) {
             req_size_bytes += entry->get_buf_ptr()->size();
         }
-#ifdef NURAFT_USE_MSQUIC
+#if NURAFT_MSQUIC_NATIVE_STREAMING
+        // The dedicated stream owns completion and byte accounting once it admits an append.
         if (try_quic_replication(*rpc_local, myself, req, handler, req_size_bytes, streaming)) {
             return;
         }

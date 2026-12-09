@@ -266,7 +266,15 @@ void configure_bench_transport(asio_service::options& options, raft_params& para
                                                               std::numeric_limits<uint32_t>::max());
     params.use_bg_thread_for_urgent_commit_ = read_bench_setting("NURAFT_BENCH_BACKGROUND_APPENDS", 1, 1) != 0;
     options.streaming_mode_ = params.max_log_gap_in_stream_ > 0;
-    options.quic_native_replication_ = read_bench_setting("NURAFT_BENCH_NATIVE_STREAM", 0, 1) != 0;
+#if NURAFT_MSQUIC_NATIVE_STREAMING
+    options.quic_native_replication_ = read_bench_setting(
+        "NURAFT_BENCH_NATIVE_STREAM", options.quic_native_replication_, 1) != 0;
+#else
+    if (read_bench_setting("NURAFT_BENCH_NATIVE_STREAM", 0, 1) != 0) {
+        throw std::invalid_argument("NURAFT_BENCH_NATIVE_STREAM requires a native-streaming build");
+    }
+    options.quic_native_replication_ = false;
+#endif
     options.quic_send_buffering_ = read_bench_setting("NURAFT_BENCH_QUIC_SEND_BUFFERING", 1, 1) != 0;
     options.quic_combine_append_frames_ = read_bench_setting("NURAFT_BENCH_COMBINE_APPEND_FRAMES", 0, 1) != 0;
     const auto metadata_bytes = read_bench_setting("NURAFT_BENCH_REQUEST_METADATA_BYTES", 0, 64 * 1024);

@@ -273,7 +273,8 @@ public:
                     quic_rpc_transport::endpoint_resolver resolve_endpoint, ptr<logger> log)
         : options_(options), schedule_timeout_(std::move(schedule)),
           resolve_endpoint_(std::move(resolve_endpoint)),
-          replication_enabled_(options.quic_native_replication_ && options.streaming_mode_),
+          replication_enabled_(NURAFT_MSQUIC_NATIVE_STREAMING &&
+                               options.quic_native_replication_ && options.streaming_mode_),
           metadata_profile_(options.write_resp_meta_ || options.read_resp_meta_), log_(std::move(log)) {
         require_quic(MsQuicOpen2(&api_), "MsQuicOpen2");
         try {
