@@ -49,3 +49,68 @@ To enable streaming mode, ensure `streaming_mode_` in [`asio_service_options`](.
 
 If a replica goes offline, streaming to that replica will be disabled to avoid wasting resources. The streaming will be reactivated once the replica comes back online.
 
+Dedicated MsQuic append stream
+-----------------------------
+
+Build with Conan `transport=msquic-native-streaming` to negotiate a second
+bidirectional stream for the Raft append pipeline. Both peers need file-based
+TLS and the existing Raft streaming settings. The `msquic-rpc` build supports
+RPC pipelining on the original stream. In a native-streaming build, set
+`asio_service_options::quic_native_replication_ = false` to opt out per service.
+Peers without native streaming negotiate the existing RPC protocol. With response metadata callbacks,
+the append stream carries a response with the original request identity for each
+callback. The receiver can retire multiple finished appends when the responses
+arrive in the same receive event.
+
+The leader probes the follower's log prefix on the RPC stream and sends later
+appends on the dedicated stream. The follower applies each batch through the
+existing Raft log matching and durability path. It acknowledges the newest
+accepted index from each receive event and includes the cumulative frame number
+so that the leader can release all covered transport credit. Raft still determines
+the commit index from the voter quorum. Elections, snapshots and other control
+messages continue to use the RPC stream. A rejected batch returns to RPC repair.
+A term change or broken connection starts with a fresh prefix probe.
+
+The two streams share a QUIC connection and its processing thread. The follower
+can still wait for its local Raft log to become durable before returning a
+successful append response. The native pipeline reduces work associated with
+tracking RPC completions. Batching remains important on fast links because
+each append still pays for decoding, log-store work, and an acknowledgement.
+Applications can attach stateful request metadata, so the transport selects the
+append route before invoking that hook and releases the channel lock while the
+hook runs.
+
+When replicas use a shared TLS certificate, set
+`asio_service_options::quic_tls_server_name_` to the expected certificate name.
+The Raft endpoint still selects the destination and port. A separate routing
+hostname is resolved asynchronously at connection setup. Address setup runs
+outside the Raft workers and channel locks because the MsQuic connection
+parameter call can wait on a worker. MsQuic verifies both the configured name
+and the certificate chain. If the option is empty, the Raft endpoint provides
+the expected certificate name or IP address.
+
+`raft_params::min_streaming_batch_entries_` lets an active pipeline combine
+small batches while a follower already has data in flight. The idle path sends
+immediately, and the final acknowledgement triggers pending writes even if they
+form a smaller batch. Zero preserves eager pipelining. Use the existing log-gap
+and byte thresholds to limit outstanding work per follower.
+
+`quic_combine_append_frames_` can process contiguous application-only frames
+that arrived together as one follower append batch. This path checks the
+prefix index and term before combining requests. It preserves frame-by-frame
+processing when the peer requires response metadata or has a request verifier.
+`quic_send_buffering_` lets MsQuic copy outbound frames by default. When disabled,
+the transport retains the frame until MsQuic returns it after acknowledgement.
+
+For `raft_bench`, the native-streaming build offers the second stream by
+default with Raft streaming enabled. Set `NURAFT_BENCH_NATIVE_STREAM=0` to
+compare RPC on the same build and `NURAFT_BENCH_MIN_STREAM_BATCH` to change the
+minimum batch size.
+`NURAFT_BENCH_TLS_SERVER_NAME` sets the certificate name independently from
+the voter endpoints. The benchmark requires committed membership before writes.
+`NURAFT_BENCH_COMBINE_APPEND_FRAMES=1` combines follower batches and
+`NURAFT_BENCH_QUIC_SEND_BUFFERING=0` selects unbuffered sends. Set
+`NURAFT_BENCH_REPLICATION_STATS=1` to record batch sizes and response counts.
+The benchmark reports how many outbound append streams received a valid
+acknowledgement so that comparisons can verify the negotiated transport.
+

@@ -38,6 +38,10 @@ limitations under the License.
 #include "strfmt.hxx"
 #include "tracer.hxx"
 
+#ifdef NURAFT_USE_MSQUIC
+#include "quic_rpc_transport.hxx"
+#endif
+
 #ifdef USE_BOOST_ASIO
     #include <boost/asio.hpp>
     namespace boost { namespace asio {
@@ -373,6 +377,10 @@ private:
     std::once_flag resolver_name_once_;
 #endif
     ptr<logger> l_;
+#ifdef NURAFT_USE_MSQUIC
+    /** Optional network backend, stopped before its deadline executor. */
+    std::unique_ptr<quic_rpc_transport> quic_transport_;
+#endif
     friend asio_service;
 };
 
@@ -2248,7 +2256,46 @@ asio_service_impl::asio_service_impl(const asio_service::options& opt,
     , client_id_counter_(1)
     , l_(l)
 {
-    if (my_opt_.enable_ssl_) {
+#ifdef NURAFT_USE_MSQUIC
+    // Preserve the explicit ASIO extension points and the existing cleartext mode.
+    if (opt.enable_ssl_ && !opt.custom_io_context_ && !opt.custom_resolver_ &&
+        !opt.ssl_context_provider_server_ && !opt.ssl_context_provider_client_ && !opt.verify_sn_) {
+        // Only deadline callbacks and Raft's delayed tasks enter the existing scheduler.
+        auto deadline = [this](uint64_t ms, std::function<void()> callback) {
+            auto timer = std::make_shared<asio::steady_timer>(get_io_svc(), std::chrono::milliseconds(ms));
+            // Retain the timer until it fires or the scheduler releases the pending operation.
+            timer->async_wait([timer, callback](const ERROR_CODE& error) {
+                if (!error) {
+                    callback();
+                }
+            });
+        };
+        // Resolve a routing hostname separately when it differs from the configured TLS identity.
+        auto resolve = [this](const std::string& host, quic_rpc_transport::address_result complete) {
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(get_io_svc());
+            // Keep the resolver alive until it can return an address or a failure to the waiting channel.
+            resolver->async_resolve(host, "0",
+                [resolver, complete = std::move(complete)](
+                    const ERROR_CODE& error, asio::ip::tcp::resolver::results_type results) {
+                    std::string address;
+                    if (!error && results.begin() != results.end()) {
+                        try {
+                            address = results.begin()->endpoint().address().to_string();
+                        } catch (const std::exception&) {
+                            address.clear();
+                        }
+                    }
+                    complete(std::move(address));
+                });
+        };
+        quic_transport_.reset(new quic_rpc_transport(opt, std::move(deadline), std::move(resolve), l_));
+        p_in("using MsQuic for NuRaft RPC");
+    }
+    const bool use_asio_tls = my_opt_.enable_ssl_ && !quic_transport_;
+#else
+    const bool use_asio_tls = my_opt_.enable_ssl_;
+#endif
+    if (use_asio_tls) {
 #ifdef SSL_LIBRARY_NOT_FOUND
         assert(0); // Should not reach here.
 #else
@@ -2317,6 +2364,11 @@ asio_service_impl::asio_service_impl(const asio_service::options& opt,
                      std::placeholders::_1 ) );
 
     unsigned int cpu_cnt = my_opt_.thread_pool_size_;
+#ifdef NURAFT_USE_MSQUIC
+    if (quic_transport_) {
+        cpu_cnt = 1;
+    }
+#endif
     if (!cpu_cnt) {
         cpu_cnt = std::thread::hardware_concurrency();
     }
@@ -2433,6 +2485,11 @@ void asio_service_impl::timer_handler(ERROR_CODE err) {
 }
 
 void asio_service_impl::stop() {
+#ifdef NURAFT_USE_MSQUIC
+    if (quic_transport_) {
+        quic_transport_->stop();
+    }
+#endif
     if (my_opt_.custom_io_context_) {
         // If custom io_context is provided, nothing to do here.
         p_in("custom io_context is provided, no need to stop the asio service "
@@ -2548,6 +2605,16 @@ ptr<rpc_client> asio_service::create_client(const std::string& endpoint) {
         return ptr<rpc_client>();
     }
 
+#ifdef NURAFT_USE_MSQUIC
+    if (impl_->quic_transport_) {
+        const auto port_number = std::stoul(port);
+        if (port_number > UINT16_MAX) {
+            return nullptr;
+        }
+        return impl_->quic_transport_->create_client(hostname, static_cast<uint16_t>(port_number),
+                                                      impl_->assign_client_id());
+    }
+#endif
     return cs_new< asio_rpc_client >
                  ( impl_,
                    impl_->get_io_svc(),
@@ -2562,6 +2629,11 @@ ptr<rpc_listener> asio_service::create_rpc_listener( ushort listening_port,
                                                      ptr<logger>& l )
 {
     try {
+#ifdef NURAFT_USE_MSQUIC
+        if (impl_->quic_transport_) {
+            return impl_->quic_transport_->create_listener(listening_port);
+        }
+#endif
         return cs_new< asio_rpc_listener >
                      ( impl_,
                        impl_->get_io_svc(),

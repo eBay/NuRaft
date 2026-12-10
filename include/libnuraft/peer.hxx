@@ -382,6 +382,14 @@ public:
         return old;
     }
 
+    /**
+     * Publish cumulative append progress from the current transport generation.
+     * A null response means the connection lost all outstanding append work.
+     */
+    void handle_quic_append_progress(const ptr<peer>& myself, uint64_t rpc_id,
+                                     size_t released_bytes, bool streaming,
+                                     ptr<resp_msg>& response, rpc_handler& completion);
+
 private:
     void handle_rpc_result(ptr<peer> myself,
                            ptr<rpc_client> my_rpc_client,

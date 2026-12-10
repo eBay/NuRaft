@@ -32,6 +32,16 @@ It will
 * 2 client threads.
 * Each payload size will be 256 bytes.
 
+The leader accepts up to 1,024 client threads. With a 12 ms round trip,
+use enough clients to keep the replication pipeline busy at the target
+rate. Set `NURAFT_BENCH_BACKGROUND_APPENDS=0` to test append submission
+on the caller's thread. The default uses Raft's background append path.
+Set `NURAFT_BENCH_REQUEST_METADATA_BYTES` to send and verify that many bytes
+of fixed metadata on each request. This setting exercises the request hooks
+and wire format without running an application authenticator.
+Set `NURAFT_BENCH_MAX_APPEND_SIZE` to match the maximum entries per append
+in a deployment. The benchmark uses Raft's standard limit when unset.
+
 After each run, **all followers MUST BE killed and then re-launched**.
 
 Quick Benchmark Results

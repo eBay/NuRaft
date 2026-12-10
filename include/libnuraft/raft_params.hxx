@@ -705,6 +705,12 @@ public:
      *     state machine catches up to the latest log index.
      */
     bool wait_for_sm_catchup_on_becoming_leader_;
+
+    /**
+     * Defer a smaller batch while this streaming peer already has log entries in flight.
+     * An idle peer always sends immediately. Zero preserves eager streaming.
+     */
+    uint32_t min_streaming_batch_entries_ = 0;
 };
 
 }

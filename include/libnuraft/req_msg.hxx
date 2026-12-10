@@ -66,6 +66,11 @@ public:
         return commit_idx_;
     }
 
+    /** Update the leader's progress watermark after appending a contiguous suffix to this request. */
+    void set_commit_idx(ulong index) {
+        commit_idx_ = index;
+    }
+
     std::vector<ptr<log_entry>>& log_entries() {
         return log_entries_;
     }
