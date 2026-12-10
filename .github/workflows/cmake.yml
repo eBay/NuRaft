@@ -30,6 +30,8 @@ jobs:
     # See: https://docs.github.com/en/free-pro-team@latest/actions/learn-github-actions/managing-complex-workflows#using-a-build-matrix
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      coverage: ${{ steps.coverage.outputs.pct }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v2
@@ -53,10 +55,48 @@ jobs:
         run: ./github_action_build.sh
 
       - name: Code Coverage Metrics
-        uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # pin@v3
-        with:
-          verbose: true
-          files: ./build/raft_cov.info.cleaned
+        id: coverage
+        # Coverage build runs only on push; pull requests use ASan build instead.
+        if: github.event_name == 'push'
+        shell: bash
+        # Line coverage = sum of lines hit (LH) / sum of lines found (LF).
+        run: |
+          pct=$(awk -F: '/^LF:/ {lf += $2} /^LH:/ {lh += $2}
+                         END {if (lf > 0) printf "%.1f", lh * 100 / lf}' \
+                build/raft_cov.info.cleaned)
+          test -n "${pct}"
+          echo "Line coverage: ${pct}%"
+          echo "pct=${pct}" >> "$GITHUB_OUTPUT"
+
+  coverage-badge:
+    # Publish the coverage number as a shields.io endpoint JSON
+    # on the orphan `badges` branch, which README refers to.
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish coverage badge
+        shell: bash
+        env:
+          PCT: ${{ needs.build.outputs.coverage }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          color=$(awk -v p="${PCT}" 'BEGIN {print (p >= 80) ? "brightgreen" : (p >= 60) ? "yellow" : "red"}')
+          mkdir badge && cd badge
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' \
+                 "${PCT}" "${color}" > coverage.json
+          cat coverage.json
+          git init -q
+          git checkout -q --orphan badges
+          git add coverage.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qm "Update coverage badge: ${PCT}%"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges
 
   build-without-asio:
     runs-on: ubuntu-latest
