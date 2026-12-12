@@ -34,6 +34,9 @@ public:
     // This flag is used only when full consensus mode is enabled.
     static constexpr uint64_t EXCLUDED_FROM_THE_QUORUM = 0x1;
 
+    // Request the follower's applied index in a successful AppendEntries reply.
+    static constexpr uint64_t REQUEST_SM_COMMIT_IDX = 0x2;
+
     req_msg(ulong term,
             msg_type type,
             int32 src,
