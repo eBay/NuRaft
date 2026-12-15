@@ -162,7 +162,7 @@ int make_group_test() {
     CHK_EQ(1, s2.raftServer->get_leader());
     CHK_EQ(1, s3.raftServer->get_leader());
 
-    // Sleep a while and check peer info.
+    // Peer info is only available on the leader.
     for (auto& entry: {s2, s3}) {
         // Non leader should not accept this API.
         raft_server::peer_info pi = entry.raftServer->get_peer_info(1);
@@ -172,14 +172,13 @@ int make_group_test() {
         CHK_Z(v_pi.size());
     }
 
+    // Reporting and tracking are off by default, so apply indices are unknown.
     for (auto srv_id: {2, 3}) {
         raft_server::peer_info pi = s1.raftServer->get_peer_info(srv_id);
         uint64_t last_log_idx = s1.raftServer->get_last_log_idx();
         CHK_EQ(srv_id, pi.id_);
         CHK_EQ(last_log_idx, pi.last_log_idx_);
-        // `track_peers_sm_commit_idx_` is not enabled by default,
-        // so `last_sm_committed_idx_` should be 0.
-        CHK_EQ(0, pi.last_sm_committed_idx_);
+        CHK_Z(pi.last_sm_committed_idx_);
         TestSuite::Msg mm;
         mm << "srv " << pi.id_ << ": " << pi.last_log_idx_
            << ", committed " << pi.last_sm_committed_idx_
@@ -196,9 +195,7 @@ int make_group_test() {
     for (raft_server::peer_info& pi: v_pi) {
         uint64_t last_log_idx = s1.raftServer->get_last_log_idx();
         CHK_EQ(last_log_idx, pi.last_log_idx_);
-        // `track_peers_sm_commit_idx_` is not enabled by default,
-        // so `last_sm_committed_idx_` should be 0.
-        CHK_EQ(0, pi.last_sm_committed_idx_);
+        CHK_Z(pi.last_sm_committed_idx_);
         TestSuite::Msg mm;
         mm << "srv " << pi.id_ << ": " << pi.last_log_idx_
            << ", committed " << pi.last_sm_committed_idx_
@@ -1765,11 +1762,13 @@ int pause_state_machine_execution_test(bool use_global_mgr) {
     _msg("organizing raft group\n");
     CHK_Z( make_group(pkgs) );
 
-    // Set async.
+    // Only the leader requests reports. Writes do not wait for peer apply.
     for (auto& entry: pkgs) {
         RaftAsioPkg* pp = entry;
         raft_params param = pp->raftServer->get_current_params();
         param.return_method_ = raft_params::async_handler;
+        param.track_peers_sm_commit_idx_ = false;
+        param.report_peers_sm_commit_idx_ = pp == &s1;
         pp->raftServer->update_params(param);
     }
 
@@ -1803,6 +1802,8 @@ int pause_state_machine_execution_test(bool use_global_mgr) {
     // Pause S3's state machine.
     s3.raftServer->pause_state_machine_execution(1000);
     CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+    const ulong paused_commit_idx = s3.raftServer->get_committed_log_idx();
+    CHK_GT(paused_commit_idx, 0);
 
     do_async_append();
 
@@ -1817,12 +1818,25 @@ int pause_state_machine_execution_test(bool use_global_mgr) {
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_FALSE( s3.getTestSm()->isSame( *s1.getTestSm() ) );
 
+    // S3 has replicated the new logs but still reports its stalled apply index.
+    const ulong last_log_idx = s1.raftServer->get_last_log_idx();
+    const auto pi = s1.raftServer->get_peer_info(s3.myId);
+    CHK_EQ(last_log_idx, pi.last_log_idx_);
+    CHK_EQ(paused_commit_idx, pi.last_sm_committed_idx_);
+    CHK_GT(s1.raftServer->get_committed_log_idx(), pi.last_sm_committed_idx_);
+
     // Resume the state machine.
     s3.raftServer->resume_state_machine_execution();
     TestSuite::sleep_sec(1, "resuming state machine execution");
 
-    // Now it should have the same data.
+    // The leader learns that S3 caught up from a heartbeat, without another write.
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
+    CHK_EQ(last_log_idx, s1.raftServer->get_peer_info(s3.myId).last_sm_committed_idx_);
+
+    // The next successful reply without a report should clear the cached index.
+    raft_params param = s1.raftServer->get_current_params();
+    param.report_peers_sm_commit_idx_ = false;
+    s1.raftServer->update_params(param);
 
     // Pause again.
     s3.raftServer->pause_state_machine_execution(1000);
@@ -1838,6 +1852,7 @@ int pause_state_machine_execution_test(bool use_global_mgr) {
     // S2 should have the same data, but not S3.
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_FALSE( s3.getTestSm()->isSame( *s1.getTestSm() ) );
+    CHK_Z(s1.raftServer->get_peer_info(s3.myId).last_sm_committed_idx_);
 
     // Restart S3.
     // Even with paused state machine, shutdown should work.

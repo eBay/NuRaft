@@ -115,6 +115,7 @@ struct raft_params {
         , use_bg_thread_for_snapshot_io_(false)
         , use_full_consensus_among_healthy_members_(false)
         , track_peers_sm_commit_idx_(false)
+        , report_peers_sm_commit_idx_(false)
         , parallel_log_appending_(false)
         , max_log_gap_in_stream_(0)
         , max_bytes_in_flight_in_stream_(0)
@@ -635,10 +636,25 @@ public:
 
     /**
      * (Experimental)
-     * If `true`, the leader will track the commit index of each peers' state machine.
-     * It can be used along with `use_full_consensus_among_healthy_members_`
+     * If `true`, the leader waits for the required peers' state machines to
+     * apply the log before returning success to the client. It can be used
+     * along with `use_full_consensus_among_healthy_members_`. Followers with
+     * this option enabled report their apply index even when not asked.
      */
     bool track_peers_sm_commit_idx_;
+
+    /**
+     * If `true`, the leader requests the follower's state machine apply index
+     * in successful AppendEntries replies, including heartbeats. This makes
+     * `raft_server::peer_info::last_sm_committed_idx_` available for monitoring
+     * without enabling `track_peers_sm_commit_idx_`.
+     *
+     * Defaults to `false`. Enable on nodes that may become leader; followers
+     * answer requests even if this option is disabled on them.
+     * If tracking is also enabled on the leader, requested reports can
+     * participate in the apply wait.
+     */
+    bool report_peers_sm_commit_idx_;
 
     /**
      * (Experimental)

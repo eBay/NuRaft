@@ -156,6 +156,9 @@ limitations under the License.
 //     the follower is marked down by itself.
 #define MARK_DOWN (0x40)
 
+// If set in an AppendEntries request, report the follower's applied index.
+#define REQUEST_SM_COMMIT_IDX_FLAG (0x80)
+
 // =======================
 
 namespace nuraft {
@@ -766,6 +769,10 @@ private:
         if (flags_ & MARK_DOWN) {
             req->set_extra_flags(
                 req->get_extra_flags() | req_msg::EXCLUDED_FROM_THE_QUORUM);
+        }
+        if (flags_ & REQUEST_SM_COMMIT_IDX_FLAG) {
+            req->set_extra_flags(
+                req->get_extra_flags() | req_msg::REQUEST_SM_COMMIT_IDX);
         }
 
         if (log_data_size > 0 && log_ctx) {
@@ -1494,6 +1501,9 @@ public:
         if (req->get_extra_flags() & req_msg::EXCLUDED_FROM_THE_QUORUM) {
             // If the request is excluded from the quorum, set the flag.
             flags |= MARK_DOWN;
+        }
+        if (req->get_extra_flags() & req_msg::REQUEST_SM_COMMIT_IDX) {
+            flags |= REQUEST_SM_COMMIT_IDX_FLAG;
         }
 
         for (auto& entry: req->log_entries()) {
