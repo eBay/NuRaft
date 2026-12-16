@@ -957,10 +957,9 @@ int remove_srv_timeout_append_entries_resp_test() {
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
 
-    // Remove S3 from leader S1 and commit the config change via S2 only,
-    // keeping S3 in srv_to_leave_ and peers_ while it still has pending requests.
+    // Remove S3 from leader S1 and commit the config change.
     s1.raftServer->remove_srv( s3.getTestMgr()->get_srv_config()->get_id() );
-    s1.fNet->execReqResp(s2_addr);
+    s1.fNet->execReqResp();
     CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
 
     // Ensure S1 has an in-flight request to S3 whose callback can be triggered.
@@ -992,10 +991,8 @@ int remove_srv_timeout_append_entries_resp_test() {
 
     raft_server::set_raft_limits(saved_limits);
 
-    // S3 should have been removed from S1's cluster config.
-    std::vector< ptr<srv_config> > configs;
-    s1.raftServer->get_srv_config_all(configs);
-    CHK_EQ(2, configs.size());
+    // S3 should have been removed from S1's peers_ list.
+    CHK_EQ(-1, s1.raftServer->get_peer_info(s3.myId).id_);
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
