@@ -128,7 +128,9 @@ public:
     }
 
     void set_config(ptr<srv_config> new_config) {
-        std::atomic_store(&config_, new_config);
+        {   std::lock_guard<std::mutex> l(config_lock_);
+            config_ = new_config;
+        }
         learner_.store(new_config->is_learner());
         new_joiner_.store(new_config->is_new_joiner());
     }
@@ -413,10 +415,12 @@ private:
     // `config_` can be replaced by `set_config()` (commit thread) while RPC
     // threads read it, so it must only be accessed via `cfg()` / `set_config()`.
     ptr<srv_config> cfg() const {
-        return std::atomic_load(&config_);
+        std::lock_guard<std::mutex> l(config_lock_);
+        return config_;
     }
 
     ptr<srv_config> config_;
+    mutable std::mutex config_lock_;
 
     /**
      * Cached from `config_` at construction; the id never changes.
