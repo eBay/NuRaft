@@ -941,6 +941,70 @@ int remove_and_then_rejoin_test() {
     return 0;
 }
 
+int remove_srv_timeout_append_entries_resp_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Remove S3 from leader S1 and commit the config change via S2 only,
+    // keeping S3 in srv_to_leave_ and peers_ while it still has pending requests.
+    s1.raftServer->remove_srv( s3.getTestMgr()->get_srv_config()->get_id() );
+    s1.fNet->execReqResp(s2_addr);
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+
+    // Ensure S1 has an in-flight request to S3 whose callback can be triggered.
+    if (s1.fNet->getNumPendingReqs(s3_addr) == 0) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_GT( s1.fNet->getNumPendingReqs(s3_addr), 0 );
+
+    // Force srv_to_leave_ to time out on the next check_srv_to_leave_timeout().
+    raft_server::limits saved_limits = raft_server::get_raft_limits();
+    raft_server::limits test_limits = saved_limits;
+    test_limits.leave_limit_ = 0;
+    raft_server::set_raft_limits(test_limits);
+
+    TestSuite::sleep_ms(10);
+
+    // Inject an accepted=false append_entries_response from S3.
+    // On handle_append_entries_resp, check_srv_to_leave_timeout() removes S3
+    // from peers_; this must not invalidate the peer iterator and crash.
+    ptr<resp_msg> late_resp = cs_new<resp_msg>(
+        s1.raftServer->get_term(),
+        msg_type::append_entries_response,
+        s3.myId,
+        s1.myId,
+        0,
+        false
+    );
+    CHK_TRUE( s1.fNet->injectRespFrom(s3_addr, late_resp) );
+
+    raft_server::set_raft_limits(saved_limits);
+
+    // S3 should have been removed from S1's cluster config.
+    std::vector< ptr<srv_config> > configs;
+    s1.raftServer->get_srv_config_all(configs);
+    CHK_EQ(2, configs.size());
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int multiple_config_change_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2227,6 +2291,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "remove and then rejoin test",
                remove_and_then_rejoin_test );
+
+    ts.doTest( "remove srv timeout append entries resp test",
+               remove_srv_timeout_append_entries_resp_test );
 
     ts.doTest( "multiple config change test",
                multiple_config_change_test );
