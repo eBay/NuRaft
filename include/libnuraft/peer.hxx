@@ -42,6 +42,9 @@ public:
           timer_task<int32>::executor& hb_exec,
           ptr<logger>& logger )
         : config_(config)
+        , id_(config->get_id())
+        , learner_(config->is_learner())
+        , new_joiner_(config->is_new_joiner())
         , scheduler_(ctx.scheduler_)
         , rpc_( ctx.rpc_cli_factory_->create_client(config->get_endpoint()) )
         , current_hb_interval_( ctx.get_params()->heart_beat_interval_ )
@@ -94,28 +97,40 @@ public:
     __nocopy__(peer);
 
 public:
+    // `id_` never changes for the lifetime of the peer, so it is read without
+    // touching `config_`. Safe to call from any thread.
     int32 get_id() const {
-        return cfg()->get_id();
+        return id_;
     }
 
+    // Call only while holding either `raft_server::lock_` or this peer's
+    // `lock_` (`get_lock()`). `set_config()` replaces the config under the
+    // peer's lock, so a reference from this call must not outlive that lock.
     const std::string& get_endpoint() const {
         return cfg()->get_endpoint();
     }
 
+    // Cached flags, updated under `set_config()`, so hot-path readers do not
+    // load `config_`.
     bool is_learner() const {
-        return cfg()->is_learner();
+        return learner_.load();
     }
 
     bool is_new_joiner() const {
-        return cfg()->is_new_joiner();
+        return new_joiner_.load();
     }
 
+    // Call only while holding either `raft_server::lock_` or this peer's
+    // `lock_` (`get_lock()`). `set_config()` replaces the config under the
+    // peer's lock, so a reference from this call must not outlive that lock.
     const srv_config& get_config() {
         return *cfg();
     }
 
     void set_config(ptr<srv_config> new_config) {
         std::atomic_store(&config_, new_config);
+        learner_.store(new_config->is_learner());
+        new_joiner_.store(new_config->is_new_joiner());
     }
 
     ptr<delayed_task>& get_hb_task() {
@@ -402,6 +417,17 @@ private:
     }
 
     ptr<srv_config> config_;
+
+    /**
+     * Cached from `config_` at construction; the id never changes.
+     */
+    const int32 id_;
+
+    /**
+     * Cached from `config_`; refreshed by `set_config()`.
+     */
+    std::atomic<bool> learner_;
+    std::atomic<bool> new_joiner_;
 
     /**
      * Heartbeat scheduler for this server.
