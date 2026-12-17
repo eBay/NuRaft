@@ -97,20 +97,23 @@ public:
     __nocopy__(peer);
 
 public:
-    // `id_` never changes for the lifetime of the peer, so it is read without
-    // touching `config_`. Safe to call from any thread.
+    /**
+     * Peer ID. Never changes, so it is read without `config_lock_`.
+     */
     int32 get_id() const {
         return id_;
     }
 
-    // Returned by value: `set_config()` can replace the config at any time,
-    // so a reference into the old config could dangle.
+    /**
+     * Endpoint of this server, returned by value.
+     */
     std::string get_endpoint() const {
-        return cfg()->get_endpoint();
+        return get_config()->get_endpoint();
     }
 
-    // Cached flags, updated under `set_config()`, so hot-path readers do not
-    // load `config_`.
+    /**
+     * Cached from `config_`; refreshed by `set_config()`.
+     */
     bool is_learner() const {
         return learner_.load();
     }
@@ -119,9 +122,12 @@ public:
         return new_joiner_.load();
     }
 
-    // Returned as a counted pointer for the same reason as `get_endpoint()`.
-    ptr<srv_config> get_config() {
-        return cfg();
+    /**
+     * Current config of this server. Safe to keep after return.
+     */
+    ptr<srv_config> get_config() const {
+        std::lock_guard<std::mutex> l(config_lock_);
+        return config_;
     }
 
     void set_config(ptr<srv_config> new_config) {
@@ -407,16 +413,13 @@ private:
                            ptr<rpc_exception>& err);
 
     /**
-     * Information (config) of this server.
+     * Config of this server. Protected by `config_lock_`.
      */
-    // `config_` can be replaced by `set_config()` (commit thread) while RPC
-    // threads read it, so it must only be accessed via `cfg()` / `set_config()`.
-    ptr<srv_config> cfg() const {
-        std::lock_guard<std::mutex> l(config_lock_);
-        return config_;
-    }
-
     ptr<srv_config> config_;
+
+    /**
+     * Protects `config_`.
+     */
     mutable std::mutex config_lock_;
 
     /**
