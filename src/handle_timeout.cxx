@@ -81,7 +81,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
             }
 
             ptr<srv_config> s_config =
-                srv_config::deserialize( *srv_to_join_->get_config().serialize() );
+                srv_config::deserialize( *srv_to_join_->get_config()->serialize() );
             bool succ = srv_to_join_->recreate_rpc(s_config, *ctx_);
             if (!succ) {
                 // Reconnection failed.

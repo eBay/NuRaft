@@ -1116,7 +1116,7 @@ bool raft_server::reconnect_client(peer& p) {
     //       but we still need to reconnect to it if we can
     //       send the latest config to the server.
     if (!s_config && p.is_leave_flag_set()) {
-        s_config = srv_config::deserialize( *p.get_config().serialize() );
+        s_config = srv_config::deserialize( *p.get_config()->serialize() );
     }
 
     if (s_config) {
@@ -1340,18 +1340,18 @@ void raft_server::check_leadership_transfer() {
     ulong cur_commit_idx = quick_commit_index_;
     for (auto& entry: peers_) {
         ptr<peer> peer_elem = entry.second;
-        const srv_config& s_conf = peer_elem->get_config();
-        int32 cur_priority = s_conf.get_priority();
+        ptr<srv_config> s_conf = peer_elem->get_config();
+        int32 cur_priority = s_conf->get_priority();
         if (cur_priority > max_priority) {
             max_priority = cur_priority;
-            successor_id = s_conf.get_id();
+            successor_id = s_conf->get_id();
         }
 
         if (peer_elem->get_matched_idx() + params->stale_log_gap_ <
                 cur_commit_idx) {
             // This peer is lagging behind.
             p_tr("peer %d is lagging behind, %" PRIu64 " < %" PRIu64,
-                 s_conf.get_id(), peer_elem->get_matched_idx(),
+                 s_conf->get_id(), peer_elem->get_matched_idx(),
                  cur_commit_idx);
             return;
         }
@@ -1360,7 +1360,7 @@ void raft_server::check_leadership_transfer() {
         if (last_resp_ms > election_lower) {
             // This replica is not responding.
             p_tr("peer %d is not responding, %" PRIu64 " ms ago",
-                 s_conf.get_id(), last_resp_ms);
+                 s_conf->get_id(), last_resp_ms);
             return;
         }
     }
@@ -1435,9 +1435,9 @@ void raft_server::yield_leadership(bool immediate_yield,
         if (entry != peers_.end()) {
             int32 srv_id = entry->first;
             ptr<peer>& pp = entry->second;
-            max_priority = pp->get_config().get_priority();
+            max_priority = pp->get_config()->get_priority();
             candidate_id = srv_id;
-            candidate_endpoint = pp->get_config().get_endpoint();
+            candidate_endpoint = pp->get_config()->get_endpoint();
             last_resp_ms = pp->get_resp_timer_us() / 1000;
         }
     }
@@ -1452,10 +1452,10 @@ void raft_server::yield_leadership(bool immediate_yield,
 
             if ( srv_id != id_ &&
                  pp_last_resp_ms <= hb_interval_ms &&
-                 pp->get_config().get_priority() > max_priority ) {
-                max_priority = pp->get_config().get_priority();
+                 pp->get_config()->get_priority() > max_priority ) {
+                max_priority = pp->get_config()->get_priority();
                 candidate_id = srv_id;
-                candidate_endpoint = pp->get_config().get_endpoint();
+                candidate_endpoint = pp->get_config()->get_endpoint();
                 last_resp_ms = pp_last_resp_ms;
             }
         }

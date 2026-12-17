@@ -103,10 +103,9 @@ public:
         return id_;
     }
 
-    // Call only while holding either `raft_server::lock_` or this peer's
-    // `lock_` (`get_lock()`). `set_config()` replaces the config under the
-    // peer's lock, so a reference from this call must not outlive that lock.
-    const std::string& get_endpoint() const {
+    // Returned by value: `set_config()` can replace the config at any time,
+    // so a reference into the old config could dangle.
+    std::string get_endpoint() const {
         return cfg()->get_endpoint();
     }
 
@@ -120,11 +119,9 @@ public:
         return new_joiner_.load();
     }
 
-    // Call only while holding either `raft_server::lock_` or this peer's
-    // `lock_` (`get_lock()`). `set_config()` replaces the config under the
-    // peer's lock, so a reference from this call must not outlive that lock.
-    const srv_config& get_config() {
-        return *cfg();
+    // Returned as a counted pointer for the same reason as `get_endpoint()`.
+    ptr<srv_config> get_config() {
+        return cfg();
     }
 
     void set_config(ptr<srv_config> new_config) {
