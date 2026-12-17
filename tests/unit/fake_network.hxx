@@ -87,6 +87,9 @@ public:
     bool handleRespFrom(const std::string& endpoint,
                         bool random_order = false);
 
+    bool injectRespFrom(const std::string& endpoint,
+                        ptr<resp_msg>& resp);
+
     void handleAllFrom(const std::string& endpoint);
 
     size_t getNumPendingReqs(const std::string& endpoint);

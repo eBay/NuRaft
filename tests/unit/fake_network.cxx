@@ -306,6 +306,20 @@ void FakeNetwork::handleAllFrom(const std::string& endpoint) {
     while (handleRespFrom(endpoint));
 }
 
+bool FakeNetwork::injectRespFrom(const std::string& endpoint,
+                                 ptr<resp_msg>& resp)
+{
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingReqs.empty()) return false;
+
+    ReqPkg req_pkg = conn->pendingReqs.front();
+    conn->pendingReqs.pop_front();
+
+    ptr<rpc_exception> exp;
+    req_pkg.whenDone(resp, exp);
+    return true;
+}
+
 size_t FakeNetwork::getNumPendingReqs(const std::string& endpoint) {
     ptr<FakeClient> conn = findClient(endpoint);
     if (!conn) return 0;
