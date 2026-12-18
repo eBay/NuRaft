@@ -1435,9 +1435,10 @@ void raft_server::yield_leadership(bool immediate_yield,
         if (entry != peers_.end()) {
             int32 srv_id = entry->first;
             ptr<peer>& pp = entry->second;
-            max_priority = pp->get_config()->get_priority();
+            auto peer_srv_conf = pp->get_config();
+            max_priority = peer_srv_conf->get_priority();
             candidate_id = srv_id;
-            candidate_endpoint = pp->get_config()->get_endpoint();
+            candidate_endpoint = peer_srv_conf->get_endpoint();
             last_resp_ms = pp->get_resp_timer_us() / 1000;
         }
     }
@@ -1450,12 +1451,13 @@ void raft_server::yield_leadership(bool immediate_yield,
             ptr<peer>& pp = entry.second;
             uint64_t pp_last_resp_ms = pp->get_resp_timer_us() / 1000;
 
+            auto peer_srv_conf = pp->get_config();
             if ( srv_id != id_ &&
                  pp_last_resp_ms <= hb_interval_ms &&
-                 pp->get_config()->get_priority() > max_priority ) {
-                max_priority = pp->get_config()->get_priority();
+                 peer_srv_conf->get_priority() > max_priority ) {
+                max_priority = peer_srv_conf->get_priority();
                 candidate_id = srv_id;
-                candidate_endpoint = pp->get_config()->get_endpoint();
+                candidate_endpoint = peer_srv_conf->get_endpoint();
                 last_resp_ms = pp_last_resp_ms;
             }
         }
