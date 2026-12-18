@@ -188,7 +188,11 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
     // conn->dstNet (endpoint): destination (sending response)
 
     ptr<FakeClient> conn = nullptr;
-    for (auto& entry: staleClients) {
+    std::list< ptr<FakeClient> > stale_snapshot;
+    {   std::lock_guard<std::mutex> ll(clientsLock);
+        stale_snapshot = staleClients;
+    }
+    for (auto& entry: stale_snapshot) {
         if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline()) {
             conn = entry;
             break;
@@ -291,13 +295,18 @@ bool FakeNetwork::handleRespFrom(const std::string& endpoint,
 
     conn->pendingResps.erase(pkg_entry);
 
-    for (auto& entry: staleClients) {
-        // If client re-connection happened, there will be
-        // stale clients. Drop all packets of them.
+    // If client re-connection happened, there will be
+    // stale clients. Drop all packets of them.
+    // `staleClients` is written by `create_client()` under `clientsLock`,
+    // so take it out under the same lock before using it.
+    std::list< ptr<FakeClient> > stale_drain;
+    {   std::lock_guard<std::mutex> ll(clientsLock);
+        stale_drain.swap(staleClients);
+    }
+    for (auto& entry: stale_drain) {
         ptr<FakeClient>& cc = entry;
         cc->dropPackets();
     }
-    staleClients.clear();
 
     return true;
 }
