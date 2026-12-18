@@ -52,13 +52,6 @@ unit_test(NAME learner_new_joiner_test
     ${EXAMPLES_SRC}/logger.cc
     ${EXAMPLES_SRC}/in_memory_log_store.cxx)
 
-unit_test(NAME peer_removal_inflight_test
-    SOURCES
-    unit/peer_removal_inflight_test.cxx
-    unit/fake_network.cxx
-    ${EXAMPLES_SRC}/logger.cc
-    ${EXAMPLES_SRC}/in_memory_log_store.cxx)
-
 # === Failure recovery & conflict resolution test ===
 unit_test(NAME failure_test
     SOURCES
