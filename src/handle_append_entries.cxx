@@ -1396,7 +1396,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         }
     }
 
-    if (!config_changing_ && p->get_config().is_new_joiner()) {
+    if (!config_changing_ && p->is_new_joiner()) {
         auto params = ctx_->get_params();
         uint64_t log_sync_stop_gap =
             params->log_sync_stop_gap_ ? params->log_sync_stop_gap_ : 1;

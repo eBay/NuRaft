@@ -236,8 +236,8 @@ void raft_server::decay_target_priority() {
         int32 new_target_priority = 1;
         for (auto& entry: peers_) {
             peer* peer_elem = entry.second.get();
-            const srv_config& s_conf = peer_elem->get_config();
-            int32 cur_priority = s_conf.get_priority();
+            ptr<srv_config> s_conf = peer_elem->get_config();
+            int32 cur_priority = s_conf->get_priority();
             if (cur_priority < target_priority_) {
                 new_target_priority = std::max(new_target_priority, cur_priority);
             }
@@ -261,8 +261,8 @@ void raft_server::update_target_priority() {
     int32 max_priority = my_priority_;
     for (auto& entry: peers_) {
         peer* peer_elem = entry.second.get();
-        const srv_config& s_conf = peer_elem->get_config();
-        int32 cur_priority = s_conf.get_priority();
+        ptr<srv_config> s_conf = peer_elem->get_config();
+        int32 cur_priority = s_conf->get_priority();
         max_priority = std::max(max_priority, cur_priority);
     }
     if (max_priority > 0) {

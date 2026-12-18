@@ -42,6 +42,9 @@ public:
           timer_task<int32>::executor& hb_exec,
           ptr<logger>& logger )
         : config_(config)
+        , id_(config->get_id())
+        , learner_(config->is_learner())
+        , new_joiner_(config->is_new_joiner())
         , scheduler_(ctx.scheduler_)
         , rpc_( ctx.rpc_cli_factory_->create_client(config->get_endpoint()) )
         , current_hb_interval_( ctx.get_params()->heart_beat_interval_ )
@@ -94,28 +97,45 @@ public:
     __nocopy__(peer);
 
 public:
+    /**
+     * Peer ID. Never changes, so it is read without `config_lock_`.
+     */
     int32 get_id() const {
-        return config_->get_id();
+        return id_;
     }
 
-    const std::string& get_endpoint() const {
-        return config_->get_endpoint();
+    /**
+     * Endpoint of this server, returned by value.
+     */
+    std::string get_endpoint() const {
+        return get_config()->get_endpoint();
     }
 
+    /**
+     * Cached from `config_`; refreshed by `set_config()`.
+     */
     bool is_learner() const {
-        return config_->is_learner();
+        return learner_.load();
     }
 
     bool is_new_joiner() const {
-        return config_->is_new_joiner();
+        return new_joiner_.load();
     }
 
-    const srv_config& get_config() {
-        return *config_;
+    /**
+     * Current config of this server. Safe to keep after return.
+     */
+    ptr<srv_config> get_config() const {
+        std::lock_guard<std::mutex> l(config_lock_);
+        return config_;
     }
 
     void set_config(ptr<srv_config> new_config) {
-        config_ = new_config;
+        {   std::lock_guard<std::mutex> l(config_lock_);
+            config_ = new_config;
+        }
+        learner_.store(new_config->is_learner());
+        new_joiner_.store(new_config->is_new_joiner());
     }
 
     ptr<delayed_task>& get_hb_task() {
@@ -393,9 +413,25 @@ private:
                            ptr<rpc_exception>& err);
 
     /**
-     * Information (config) of this server.
+     * Config of this server. Protected by `config_lock_`.
      */
     ptr<srv_config> config_;
+
+    /**
+     * Protects `config_`.
+     */
+    mutable std::mutex config_lock_;
+
+    /**
+     * Cached from `config_` at construction; the id never changes.
+     */
+    const int32 id_;
+
+    /**
+     * Cached from `config_`; refreshed by `set_config()`.
+     */
+    std::atomic<bool> learner_;
+    std::atomic<bool> new_joiner_;
 
     /**
      * Heartbeat scheduler for this server.
