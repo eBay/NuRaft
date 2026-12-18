@@ -465,6 +465,7 @@ int add_node_error_cases_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+    nonexistent.raftServer->shutdown();
 
     f_base->destroy();
 
