@@ -24,6 +24,10 @@ limitations under the License.
 #include "raft_server.hxx"
 #include "tracer.hxx"
 
+#if NURAFT_MSQUIC_NATIVE_STREAMING
+#include "quic_rpc_transport.hxx"
+#endif
+
 #include <unordered_set>
 
 namespace nuraft {
@@ -46,7 +50,6 @@ void peer::send_req( ptr<peer> myself,
              msg_type_to_string( req->get_type() ).c_str() );
     }
 
-    ptr<rpc_result> pending = cs_new<rpc_result>(handler);
     ptr<rpc_client> rpc_local = nullptr;
     {   std::lock_guard<std::mutex> l(rpc_protector_);
         if (!rpc_) {
@@ -64,8 +67,15 @@ void peer::send_req( ptr<peer> myself,
         for (auto& entry: req->log_entries()) {
             req_size_bytes += entry->get_buf_ptr()->size();
         }
+#if NURAFT_MSQUIC_NATIVE_STREAMING
+        // The dedicated stream owns completion and byte accounting once it admits an append.
+        if (try_quic_replication(*rpc_local, myself, req, handler, req_size_bytes, streaming)) {
+            return;
+        }
+#endif
     }
 
+    ptr<rpc_result> pending = cs_new<rpc_result>(handler);
     rpc_handler h = (rpc_handler)std::bind
                     ( &peer::handle_rpc_result,
                       this,
@@ -81,6 +91,48 @@ void peer::send_req( ptr<peer> myself,
         myself->bytes_in_flight_add(req_size_bytes);
         rpc_local->send(req, h);
     }
+}
+
+void peer::handle_quic_append_progress(const ptr<peer>& myself, uint64_t rpc_id,
+                                       size_t released_bytes, bool streaming,
+                                       ptr<resp_msg>& response, rpc_handler& completion) {
+    {
+        std::lock_guard<std::mutex> hold(rpc_protector_);
+        if (abandoned_ || !rpc_ || rpc_->get_id() != rpc_id) {
+            return;
+        }
+        reset_stale_rpc_responses();
+        if (response) {
+            bytes_in_flight_sub(released_bytes);
+            try_set_free(append_entries_request, streaming);
+        } else {
+            rpc_.reset();
+            reset_stream();
+            reset_bytes_in_flight();
+            set_free();
+            set_snapshot_sync_is_needed(false);
+        }
+    }
+
+    reset_active_timer();
+    ptr<rpc_exception> error;
+    if (response) {
+        {
+            auto_lock(lock_);
+            resume_hb_speed();
+        }
+        response->set_peer(myself);
+        reconn_backoff_.reset();
+        reconn_backoff_.set_duration_ms(1);
+    } else {
+        {
+            auto_lock(lock_);
+            slow_down_hb();
+        }
+        auto failed = cs_new<req_msg>(0, append_entries_request, 0, get_id(), 0, 0, 0);
+        error = cs_new<rpc_exception>("MsQuic replication stream closed", failed);
+    }
+    completion(response, error);
 }
 
 // WARNING:

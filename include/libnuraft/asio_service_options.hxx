@@ -140,8 +140,12 @@ struct asio_service_options {
         {}
 
     /**
-     * Number of ASIO worker threads.
-     * If zero, it will be automatically set to number of cores.
+     * Number of network worker threads.
+     * With ASIO, zero selects the number of cores.
+     * With MsQuic, a positive value selects the process-wide partition count,
+     * with one low-latency transport worker per partition. Zero uses MsQuic's
+     * automatic setting or an existing process pool. All nonzero settings in
+     * the same process must agree. A separate ASIO thread runs Raft timers.
      */
     size_t thread_pool_size_;
 
@@ -317,6 +321,30 @@ struct asio_service_options {
 #else
     asio::io_context* custom_io_context_;
 #endif
+
+    /**
+     * Allow a native-streaming build to offer a dedicated append stream when Raft streaming is enabled.
+     * Set false to use the MsQuic RPC stream for appends and control messages on this service.
+     * Peers that cannot negotiate the append stream use the RPC stream.
+     */
+    bool quic_native_replication_ = true;
+
+    /**
+     * Let MsQuic copy queued sends by default. Disabling retains caller-owned frames
+     * through transport acknowledgement.
+     */
+    bool quic_send_buffering_ = true;
+
+    /** Apply compatible append frames from one MsQuic receive event as a single Raft batch. */
+    bool quic_combine_append_frames_ = false;
+
+    /**
+     * Expected TLS certificate name for MsQuic peers with a shared service identity.
+     * The Raft endpoint still selects the destination address and port. If empty,
+     * MsQuic verifies the endpoint's name or address against the certificate.
+     */
+    std::string quic_tls_server_name_;
+
 };
 
 }

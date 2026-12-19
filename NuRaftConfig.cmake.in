@@ -8,4 +8,8 @@ if (NOT DISABLE_OPENSSL)
     find_dependency(OpenSSL)
 endif ()
 
+if (@NURAFT_USE_MSQUIC@)
+    find_dependency(msquic CONFIG)
+endif ()
+
 include("${CMAKE_CURRENT_LIST_DIR}/NuRaftTargets.cmake")
