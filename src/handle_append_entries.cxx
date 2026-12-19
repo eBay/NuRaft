@@ -666,6 +666,14 @@ ptr<req_msg> raft_server::create_append_entries_req(ptr<peer>& pp ,
         }
     }
 
+    if ( params->auto_adjust_quorum_for_small_cluster_ &&
+         get_num_voting_members() == 2 &&
+         get_quorum_for_commit() == 0 ) {
+        // Quorum has been auto-adjusted to 1, this follower is excluded.
+        req->set_extra_flags(
+            req->get_extra_flags() | req_msg::EXCLUDED_FROM_THE_QUORUM);
+    }
+
     return req;
 }
 
