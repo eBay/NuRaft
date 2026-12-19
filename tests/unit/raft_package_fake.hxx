@@ -50,9 +50,6 @@ public:
         {}
 
     ~RaftPkg() {
-        // The server's background threads log through myLogWrapper, so stop
-        // them before the logger is destroyed.
-        if (raftServer) raftServer->shutdown();
         if (myLogWrapper) myLogWrapper->destroy();
         if (fNet) fNet->shutdown();
     }
