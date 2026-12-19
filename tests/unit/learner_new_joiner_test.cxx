@@ -258,6 +258,7 @@ int initiate_vote_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
 
     f_base->destroy();
 
@@ -334,6 +335,7 @@ int new_joiner_take_over_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
 
     f_base->destroy();
 
