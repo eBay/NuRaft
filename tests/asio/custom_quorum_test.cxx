@@ -252,6 +252,56 @@ int auto_quorum_size_election_test() {
     return 0;
 }
 
+int auto_quorum_size_self_mark_down_test() {
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2};
+
+    _msg("launching asio-raft servers\n");
+    CHK_Z( launch_servers(pkgs, false) );
+
+    _msg("organizing raft group\n");
+    CHK_Z( make_group(pkgs) );
+    TestSuite::sleep_sec(1, "wait for Raft group ready");
+
+    raft_params params = s1.raftServer->get_current_params();
+    params.auto_adjust_quorum_for_small_cluster_ = true;
+    s1.raftServer->update_params(params);
+    s2.raftServer->update_params(params);
+
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_FALSE( s2.raftServer->is_excluded_by_leader() );
+
+    // S2: self mark down.
+    s2.raftServer->set_self_mark_down(true);
+    // Quorum adjustment is checked every 1 second.
+    TestSuite::sleep_ms(1500, "wait for quorum adjust");
+
+    // Quorum should be adjusted, and S2 should be excluded.
+    CHK_EQ( 1, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_TRUE( s2.raftServer->is_excluded_by_leader() );
+
+    // S2: clear self mark down.
+    s2.raftServer->set_self_mark_down(false);
+    TestSuite::sleep_ms(1500, "wait for quorum restore");
+
+    // Quorum should be restored, and S2 should not be excluded.
+    CHK_EQ( 0, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_FALSE( s2.raftServer->is_excluded_by_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    TestSuite::sleep_sec(1, "shutting down");
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 int full_consensus_test() {
     reset_log_files();
 
@@ -1483,6 +1533,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto quorum size for election test",
                auto_quorum_size_election_test );
+
+    ts.doTest( "auto quorum size with self mark down test",
+               auto_quorum_size_self_mark_down_test );
 
     ts.doTest( "full consensus test",
                full_consensus_test );
