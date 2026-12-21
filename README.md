@@ -115,6 +115,36 @@ to build locally and export the package to conan cache/repository or use it in *
 1. You can control supported build options via command line as well, ex:
     `conan build . -o build_tests=True`
 
+### Select the peer transport
+
+Conan builds three package variants with the `transport` option.
+
+```sh
+conan create . -o '&:transport=asio'                     # Default, ASIO over TCP
+conan create . -o '&:transport=msquic-rpc'               # Raft RPC over QUIC
+conan create . -o '&:transport=msquic-native-streaming'  # Dedicated QUIC append stream
+```
+
+Both MsQuic variants require a Conan remote with `msquic/2.6.4` and use QUIC
+for peers configured with file-based TLS credentials. The peer port must carry
+UDP on every voter. The ASIO scheduler still runs Raft timers. Cleartext and
+ASIO-specific TLS, resolver, or I/O context configurations use the ASIO
+transport.
+
+When building a consumer, use `-o 'nuraft/*:transport=msquic-native-streaming'`
+or `-o 'nuraft/*:transport=msquic-rpc'`. Both variants support Raft's existing
+RPC pipelining. The native variant can negotiate a separate append stream when
+[Raft streaming](docs/streaming_mode.md) is enabled on both peers. Set
+`asio_service_options::quic_native_replication_ = false` to keep a service on
+the original MsQuic RPC stream with the native package.
+
+For a direct CMake build, enable `NURAFT_USE_MSQUIC` for RPC and also enable
+`NURAFT_MSQUIC_NATIVE_STREAMING` for the dedicated append stream.
+
+A positive `asio_service_options::thread_pool_size_` sets
+the MsQuic worker count at process startup. Zero selects the process default.
+Explicit settings for services in the same process must agree.
+
 How to Use
 ----------
 Please refer to [this document](./docs/how_to_use.md).

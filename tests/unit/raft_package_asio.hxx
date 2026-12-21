@@ -23,6 +23,9 @@ limitations under the License.
 
 #include "nuraft.hxx"
 
+#include <cstdlib>
+#include <stdexcept>
+
 #if defined(__linux__) || defined(__APPLE__)
     #include <unistd.h>
 #endif
@@ -88,6 +91,24 @@ public:
         if (pos == std::string::npos) return false;
         if (sn.substr(pos+3, 9) == "localhost") return true;
         return false;
+    }
+
+    /** Reuse real-network cases with the verified file credentials of the QUIC fixture. */
+    static void configureQuicTestTls(asio_service::options& options) {
+        const char* cert = std::getenv("NURAFT_TEST_QUIC_CERT");
+        if (!cert) {
+            return;
+        }
+        const char* key = std::getenv("NURAFT_TEST_QUIC_KEY");
+        if (!*cert || !key || !*key) {
+            throw std::invalid_argument("Set NURAFT_TEST_QUIC_CERT and NURAFT_TEST_QUIC_KEY together");
+        }
+        options.enable_ssl_ = true;
+        options.server_cert_file_ = cert;
+        options.server_key_file_ = key;
+        options.root_cert_file_ = cert;
+        options.verify_sn_ = nullptr;
+        options.ssl_context_provider_client_ = nullptr;
     }
 
     void initServer(bool enable_ssl = false,
@@ -156,6 +177,7 @@ public:
         if (customIoContext) {
             asio_opt.custom_io_context_ = customIoContext;
         }
+        configureQuicTestTls(asio_opt);
         asioSvc = use_global_asio
                   ? nuraft_global_mgr::init_asio_service(asio_opt, myLog)
                   : cs_new<asio_service>(asio_opt, myLog);
@@ -163,6 +185,9 @@ public:
         int raft_port = 20000 + myId * 10;
         ptr<rpc_listener> listener
                           ( asioSvc->create_rpc_listener(raft_port, myLog) );
+        if (!listener) {
+            throw std::runtime_error("Raft test listener failed to bind port " + std::to_string(raft_port));
+        }
         ptr<delayed_task_scheduler> scheduler = asioSvc;
         ptr<rpc_client_factory> rpc_cli_factory = asioSvc;
 
@@ -201,6 +226,7 @@ public:
             asio_opt.server_key_file_   = "./key.pem";
         }
 
+        configureQuicTestTls(asio_opt);
         asioSvc = use_global_asio
                   ? nuraft_global_mgr::init_asio_service(asio_opt, myLog)
                   : cs_new<asio_service>(asio_opt, myLog);
@@ -208,6 +234,9 @@ public:
         int raft_port = 20000 + myId * 10;
         ptr<rpc_listener> listener
                           ( asioSvc->create_rpc_listener(raft_port, myLog) );
+        if (!listener) {
+            throw std::runtime_error("Raft test listener failed to bind port " + std::to_string(raft_port));
+        }
         ptr<delayed_task_scheduler> scheduler = asioSvc;
         ptr<rpc_client_factory> rpc_cli_factory = asioSvc;
 
