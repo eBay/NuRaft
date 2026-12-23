@@ -1257,6 +1257,9 @@ protected:
      */
     std::atomic<int32> leader_;
 
+    /** Last leader whose AppendEntries was accepted, protected by lock_. */
+    int32 last_known_leader_;
+
     /**
      * (Read-only)
      * ID of this server.

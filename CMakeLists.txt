@@ -325,7 +325,6 @@ set(RAFT_CORE
     ${ROOT_SRC}/handle_timeout.cxx
     ${ROOT_SRC}/handle_user_cmd.cxx
     ${ROOT_SRC}/handle_vote.cxx
-    ${ROOT_SRC}/launcher.cxx
     ${ROOT_SRC}/log_entry.cxx
     ${ROOT_SRC}/peer.cxx
     ${ROOT_SRC}/raft_server.cxx
@@ -335,6 +334,9 @@ set(RAFT_CORE
     ${ROOT_SRC}/srv_config.cxx
     ${ROOT_SRC}/stat_mgr.cxx
 )
+if(NOT DISABLE_ASIO)
+    list(APPEND RAFT_CORE ${ROOT_SRC}/launcher.cxx)
+endif()
 add_library(RAFT_CORE_OBJ OBJECT ${RAFT_CORE})
 target_link_libraries(RAFT_CORE_OBJ ${LIBRARIES})
 
