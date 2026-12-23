@@ -24,6 +24,18 @@ To address the above issue, each node sends "pre-vote" request before initiating
 
 Otherwise, the election timer of a voter has already expired, then the voter treats it as the leader's death so that it accepts the pre-vote request. Once the vote initiator receives acceptance from a majority of servers, it finally increases its term and initiates the actual vote.
 
+When repeated pre-votes are rejected by a quorum, the initiator requests a
+reconnection from its current leader or, if unknown, the last leader whose
+AppendEntries it accepted. This leader ID is kept in memory only. A retained
+peer entry is enough to attempt a reconnect, even if the cached leader has been
+removed from the configuration. If no peer entry is found for the target, the
+existing `system_exit(-22)` path is used.
+The leader schedules a reconnect to the initiator; repeated requests do not
+postpone an already scheduled reconnect. An accepted response means only that
+the reconnect has been scheduled, not that heartbeat delivery has recovered.
+RPC errors, rejected responses and busy connections retain their existing
+handling and do not themselves trigger `system_exit(-22)`.
+
 Now let's re-visit the above issue. `S5` will initiate pre-vote first. Since `S2`, `S3`, and `S4` keep receiving heartbeat from `S1`, they will always reject pre-vote requests, and there will be no disruption.
 
 The overall process in this library is as follows:

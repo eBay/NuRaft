@@ -1259,6 +1259,170 @@ int custom_user_context_test() {
     return 0;
 }
 
+enum class ReconnectScenario {
+    reconnect_with_cached_leader,           // Reconnect through cached S1 and restore heartbeats.
+    exit_when_cache_is_empty,               // No cached leader: preserve the -22 exit behavior.
+    use_leader_from_accepted_append,        // Accepted S3 AppendEntries: reconnect to S3.
+    preserve_cache_after_rejected_append,   // Rejected S3 AppendEntries: keep reconnecting to S1.
+    try_retained_peer_after_config_removal  // Removed S1 still has a peer: try reconnecting, do not exit.
+};
+
+// Exercise pre-vote rejection with different cached-leader and peer-list states.
+int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
+    class ExitRecordingMgr : public TestMgr {
+    public:
+        ExitRecordingMgr(int srv_id, const std::string& endpoint)
+            : TestMgr(srv_id, endpoint), exitCode(0) {}
+        void system_exit(const int exit_code) override { exitCode = exit_code; }
+        int exitCode;
+    };
+
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    auto exit_mgr = cs_new<ExitRecordingMgr>(s2.myId, s2.myEndpoint);
+    TestSuite::GcFunc cleanup([&]() {
+        for (auto* pkg: pkgs) {
+            if (pkg->raftServer) pkg->raftServer->shutdown();
+        }
+        f_base->destroy();
+    });
+
+    CHK_Z( launch_servers(pkgs, nullptr, false, cb_default, [&](RaftPkg* pkg) {
+        if (pkg->myId == s2.myId) {
+            pkg->sMgr = exit_mgr;
+            pkg->ctx->state_mgr_ = exit_mgr;
+        }
+    }) );
+    CHK_Z( make_group(pkgs) );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    if (scenario == ReconnectScenario::exit_when_cache_is_empty) {
+        s2.raftServer->shutdown();
+        s2.restartServer();
+        s2.fNet->listen(s2.raftServer);
+        CHK_EQ( -1, s2.raftServer->get_leader() );
+    }
+
+    raft_params params = s3.raftServer->get_current_params();
+    params.with_election_timeout_lower(100000);
+    params.with_election_timeout_upper(200000);
+    s3.raftServer->update_params(params);
+
+    auto saved_limits = raft_server::get_raft_limits();
+    TestSuite::GcFunc restore_limits([&]() {
+        raft_server::set_raft_limits(saved_limits);
+    });
+    auto test_limits = saved_limits;
+    test_limits.pre_vote_rejection_limit_ = 2;
+    raft_server::set_raft_limits(test_limits);
+
+    // Leave only the leader-to-S2 heartbeat undelivered.
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
+    const auto old_client_id = s1.fNet->findClient(s2.myEndpoint)->get_id();
+
+    if (scenario == ReconnectScenario::use_leader_from_accepted_append ||
+        scenario == ReconnectScenario::preserve_cache_after_rejected_append) {
+        bool valid = scenario == ReconnectScenario::use_leader_from_accepted_append;
+        ptr<req_msg> req = cs_new<req_msg>(
+            s2.raftServer->get_term() + (valid ? 1 : 0),
+            msg_type::append_entries_request, s3.myId, s2.myId,
+            0, valid ? 0 : 100000, 0);
+        ptr<resp_msg> resp = s2.fNet->gotMsg(req);
+        CHK_NONNULL( resp.get() );
+        CHK_EQ( valid, resp->get_accepted() );
+        CHK_EQ( valid ? s3.myId : s1.myId, s2.raftServer->get_leader() );
+    }
+
+    const auto term = s2.raftServer->get_term();
+    for (int round = 0; round < test_limits.pre_vote_rejection_limit_; ++round) {
+        s2.fTimer->invoke(timer_task_type::election_timer);
+        CHK_EQ( -1, s2.raftServer->get_leader() );
+        CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+        CHK_TRUE( s2.fNet->execReqResp(s3.myEndpoint) );
+        CHK_EQ( term, s2.raftServer->get_term() );
+        if (round + 1 < test_limits.pre_vote_rejection_limit_) {
+            CHK_Z( exit_mgr->exitCode );
+            CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+            if (scenario == ReconnectScenario::try_retained_peer_after_config_removal) {
+                // Simulate a committed removal while the peer is still retained.
+                auto config = s2.raftServer->get_config();
+                config->get_servers().remove_if([&](const ptr<srv_config>& server) {
+                    return server->get_id() == s1.myId;
+                });
+                s2.raftServer->send_reconnect_request();
+                CHK_Z( exit_mgr->exitCode );
+                CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+                return 0;
+            }
+        }
+    }
+
+    if (scenario == ReconnectScenario::exit_when_cache_is_empty) {
+        CHK_EQ( -22, exit_mgr->exitCode );
+        CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+        CHK_Z( s2.fNet->getNumPendingReqs(s3.myEndpoint) );
+        return 0;
+    }
+
+    CHK_Z( exit_mgr->exitCode );
+    const bool target_is_s3 =
+        scenario == ReconnectScenario::use_leader_from_accepted_append;
+    CHK_EQ( target_is_s3 ? 0 : 1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+    CHK_EQ( target_is_s3 ? 1 : 0, s2.fNet->getNumPendingReqs(s3.myEndpoint) );
+    if (scenario != ReconnectScenario::reconnect_with_cached_leader) return 0;
+
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+    TestSuite::sleep_ms(1800, "wait before another rejected pre-vote");
+
+    // Another rejection sends a duplicate reconnect request to the leader.
+    s2.fTimer->invoke(timer_task_type::election_timer);
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+    CHK_TRUE( s2.fNet->execReqResp(s3.myEndpoint) );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+
+    TestSuite::sleep_ms(1800, "wait for the original reconnect timer");
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    CHK_NEQ( old_client_id, s1.fNet->findClient(s2.myEndpoint)->get_id() );
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_Z( exit_mgr->exitCode );
+
+    // A later reconnect must still be schedulable after the first completes.
+    const auto reconnected_client_id =
+        s1.fNet->findClient(s2.myEndpoint)->get_id();
+    s2.raftServer->send_reconnect_request();
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+    TestSuite::sleep_ms(3500, "wait for a subsequent reconnect");
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    CHK_NEQ( reconnected_client_id,
+             s1.fNet->findClient(s2.myEndpoint)->get_id() );
+    return 0;
+}
+
+int follower_reconnect_after_prevote_rejection_test() {
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::reconnect_with_cached_leader) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::exit_when_cache_is_empty) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::use_leader_from_accepted_append) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::preserve_cache_after_rejected_append) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::try_retained_peer_after_config_removal) );
+    return 0;
+}
+
 int follower_reconnect_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2306,6 +2470,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "follower reconnect test",
                follower_reconnect_test );
+
+    ts.doTest( "follower reconnect after prevote rejection test",
+               follower_reconnect_after_prevote_rejection_test );
 
     ts.doTest( "join empty node test",
                join_empty_node_test );

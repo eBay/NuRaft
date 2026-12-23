@@ -316,6 +316,8 @@ public:
     int32 get_hb_cnt_since_leave() const    { return hb_cnt_since_leave_; }
 
     void schedule_reconnection() {
+        // Duplicate requests must not postpone an already scheduled reconnect.
+        if (reconn_scheduled_) return;
         reconn_timer_.set_duration_sec(3);
         reconn_timer_.reset();
         reconn_scheduled_ = true;

@@ -52,6 +52,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     : bg_append_ea_(nullptr)
     , initialized_(false)
     , leader_(-1)
+    , last_known_leader_(-1)
     , id_(ctx->state_mgr_->server_id())
     , target_priority_(srv_config::INIT_PRIORITY)
     , votes_responded_(0)
@@ -1045,14 +1046,21 @@ void raft_server::send_reconnect_request() {
         return;
     }
 
+    int32 reconnect_target = leader_;
+    if (reconnect_target == -1) {
+        reconnect_target = last_known_leader_;
+        p_in("current leader is unknown, reconnect to last known leader %d",
+             reconnect_target);
+    }
+
     // Find leader object.
-    auto entry = peers_.find(leader_);
+    auto entry = peers_.find(reconnect_target);
     if (entry != peers_.end()) {
         ptr<peer> p_leader = entry->second;
         ptr<req_msg> req = cs_new<req_msg>( state_->get_term(),
                                             msg_type::reconnect_request,
                                             id_,
-                                            leader_,
+                                            reconnect_target,
                                             0, 0, 0 );
 
         if (p_leader->make_busy()) {
@@ -1064,7 +1072,7 @@ void raft_server::send_reconnect_request() {
 
     } else {
         // LCOV_EXCL_START
-        p_ft("cannot find leader!");
+        p_ft("cannot find leader %d to reconnect!", reconnect_target);
         ctx_->state_mgr_->system_exit(N22_unrecoverable_isolation);
         // LCOV_EXCL_STOP
     }

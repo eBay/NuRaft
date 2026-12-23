@@ -1059,6 +1059,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     }
 
     leader_ = req.get_src();
+    last_known_leader_ = req.get_src();
 
     // WARNING:
     //   If this node was leader but now follower, and right after
