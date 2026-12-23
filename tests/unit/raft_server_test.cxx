@@ -1260,13 +1260,14 @@ int custom_user_context_test() {
 }
 
 enum class ReconnectScenario {
-    recovery,
-    no_cache,
-    updated_cache,
-    invalid_append,
-    removed_peer
+    reconnect_with_cached_leader,           // Reconnect through cached S1 and restore heartbeats.
+    exit_when_cache_is_empty,               // No cached leader: preserve the -22 exit behavior.
+    use_leader_from_accepted_append,        // Accepted S3 AppendEntries: reconnect to S3.
+    preserve_cache_after_rejected_append,   // Rejected S3 AppendEntries: keep reconnecting to S1.
+    try_retained_peer_after_config_removal  // Removed S1 still has a peer: try reconnecting, do not exit.
 };
 
+// Exercise pre-vote rejection with different cached-leader and peer-list states.
 int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
     class ExitRecordingMgr : public TestMgr {
     public:
@@ -1299,7 +1300,7 @@ int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
     CHK_Z( make_group(pkgs) );
     CHK_EQ( s1.myId, s2.raftServer->get_leader() );
 
-    if (scenario == ReconnectScenario::no_cache) {
+    if (scenario == ReconnectScenario::exit_when_cache_is_empty) {
         s2.raftServer->shutdown();
         s2.restartServer();
         s2.fNet->listen(s2.raftServer);
@@ -1325,9 +1326,9 @@ int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
     const auto old_client_id = s1.fNet->findClient(s2.myEndpoint)->get_id();
 
-    if (scenario == ReconnectScenario::updated_cache ||
-        scenario == ReconnectScenario::invalid_append) {
-        bool valid = scenario == ReconnectScenario::updated_cache;
+    if (scenario == ReconnectScenario::use_leader_from_accepted_append ||
+        scenario == ReconnectScenario::preserve_cache_after_rejected_append) {
+        bool valid = scenario == ReconnectScenario::use_leader_from_accepted_append;
         ptr<req_msg> req = cs_new<req_msg>(
             s2.raftServer->get_term() + (valid ? 1 : 0),
             msg_type::append_entries_request, s3.myId, s2.myId,
@@ -1348,21 +1349,21 @@ int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
         if (round + 1 < test_limits.pre_vote_rejection_limit_) {
             CHK_Z( exit_mgr->exitCode );
             CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
-            if (scenario == ReconnectScenario::removed_peer) {
+            if (scenario == ReconnectScenario::try_retained_peer_after_config_removal) {
                 // Simulate a committed removal while the peer is still retained.
                 auto config = s2.raftServer->get_config();
                 config->get_servers().remove_if([&](const ptr<srv_config>& server) {
                     return server->get_id() == s1.myId;
                 });
                 s2.raftServer->send_reconnect_request();
-                CHK_EQ( -22, exit_mgr->exitCode );
-                CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+                CHK_Z( exit_mgr->exitCode );
+                CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
                 return 0;
             }
         }
     }
 
-    if (scenario == ReconnectScenario::no_cache) {
+    if (scenario == ReconnectScenario::exit_when_cache_is_empty) {
         CHK_EQ( -22, exit_mgr->exitCode );
         CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
         CHK_Z( s2.fNet->getNumPendingReqs(s3.myEndpoint) );
@@ -1370,10 +1371,11 @@ int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
     }
 
     CHK_Z( exit_mgr->exitCode );
-    const bool target_is_s3 = scenario == ReconnectScenario::updated_cache;
+    const bool target_is_s3 =
+        scenario == ReconnectScenario::use_leader_from_accepted_append;
     CHK_EQ( target_is_s3 ? 0 : 1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
     CHK_EQ( target_is_s3 ? 1 : 0, s2.fNet->getNumPendingReqs(s3.myEndpoint) );
-    if (scenario != ReconnectScenario::recovery) return 0;
+    if (scenario != ReconnectScenario::reconnect_with_cached_leader) return 0;
 
     CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
     TestSuite::sleep_ms(1800, "wait before another rejected pre-vote");
@@ -1408,11 +1410,16 @@ int follower_reconnect_after_prevote_rejection(ReconnectScenario scenario) {
 }
 
 int follower_reconnect_after_prevote_rejection_test() {
-    CHK_Z( follower_reconnect_after_prevote_rejection(ReconnectScenario::recovery) );
-    CHK_Z( follower_reconnect_after_prevote_rejection(ReconnectScenario::no_cache) );
-    CHK_Z( follower_reconnect_after_prevote_rejection(ReconnectScenario::updated_cache) );
-    CHK_Z( follower_reconnect_after_prevote_rejection(ReconnectScenario::invalid_append) );
-    CHK_Z( follower_reconnect_after_prevote_rejection(ReconnectScenario::removed_peer) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::reconnect_with_cached_leader) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::exit_when_cache_is_empty) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::use_leader_from_accepted_append) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::preserve_cache_after_rejected_append) );
+    CHK_Z( follower_reconnect_after_prevote_rejection(
+        ReconnectScenario::try_retained_peer_after_config_removal) );
     return 0;
 }
 

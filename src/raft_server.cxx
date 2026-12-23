@@ -1047,8 +1047,7 @@ void raft_server::send_reconnect_request() {
     }
 
     int32 reconnect_target = leader_;
-    const bool using_last_known_leader = reconnect_target == -1;
-    if (using_last_known_leader) {
+    if (reconnect_target == -1) {
         reconnect_target = last_known_leader_;
         p_in("current leader is unknown, reconnect to last known leader %d",
              reconnect_target);
@@ -1056,8 +1055,7 @@ void raft_server::send_reconnect_request() {
 
     // Find leader object.
     auto entry = peers_.find(reconnect_target);
-    if (entry != peers_.end() &&
-        (!using_last_known_leader || get_config()->get_server(reconnect_target))) {
+    if (entry != peers_.end()) {
         ptr<peer> p_leader = entry->second;
         ptr<req_msg> req = cs_new<req_msg>( state_->get_term(),
                                             msg_type::reconnect_request,
@@ -1074,7 +1072,7 @@ void raft_server::send_reconnect_request() {
 
     } else {
         // LCOV_EXCL_START
-        p_ft("cannot find eligible leader %d to reconnect!", reconnect_target);
+        p_ft("cannot find leader %d to reconnect!", reconnect_target);
         ctx_->state_mgr_->system_exit(N22_unrecoverable_isolation);
         // LCOV_EXCL_STOP
     }

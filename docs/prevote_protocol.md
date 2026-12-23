@@ -26,9 +26,10 @@ Otherwise, the election timer of a voter has already expired, then the voter tre
 
 When repeated pre-votes are rejected by a quorum, the initiator requests a
 reconnection from its current leader or, if unknown, the last leader whose
-AppendEntries it accepted. This leader ID is kept in memory only. The cached
-leader must still belong to the current configuration and have a peer entry;
-otherwise, the existing `system_exit(-22)` path is used.
+AppendEntries it accepted. This leader ID is kept in memory only. A retained
+peer entry is enough to attempt a reconnect, even if the cached leader has been
+removed from the configuration. If no peer entry is found for the target, the
+existing `system_exit(-22)` path is used.
 The leader schedules a reconnect to the initiator; repeated requests do not
 postpone an already scheduled reconnect. An accepted response means only that
 the reconnect has been scheduled, not that heartbeat delivery has recovered.
