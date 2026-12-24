@@ -112,6 +112,14 @@ ptr< cmd_result< ptr<buffer> > > raft_server::append_entries_ext
 
 ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bool to)
 {
+    // Keep the configuration snapshot, log index allocation, and insertion
+    // serialized with both server state/configuration changes and client
+    // appends. In dual-mutex mode client appends hold cli_lock_; in
+    // single-mutex mode lock_ provides that serialization. The lock order
+    // matches the existing lock_ -> cli_lock_ order used elsewhere.
+    std::unique_lock<std::recursive_mutex> lock_guard(lock_);
+    recur_lock(cli_lock_);
+
     ptr<cmd_result<ptr<buffer>>> ret = cs_new<cmd_result<ptr<buffer>>>(nullptr);
     if (role_ != srv_role::leader || write_paused_) {
         p_er("this is not a leader, cannot handle flip_learner_flag");
@@ -438,4 +446,3 @@ void raft_server::cleanup_auto_fwd_pkgs() {
 }
 
 } // namespace nuraft;
-
