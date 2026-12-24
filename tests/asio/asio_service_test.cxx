@@ -40,6 +40,7 @@ limitations under the License.
 #if defined(__linux__) || defined(__APPLE__)
     #include <future>
     #include <pthread.h>
+    #include <thread>
 #endif
 #if defined(__linux__)
     #include <dirent.h>
@@ -1948,6 +1949,96 @@ int flip_learner_flag_test() {
     return 0;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+int flip_learner_flag_serializes_with_append_test(bool single_mutex) {
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+    std::string s3_addr = "tcp://127.0.0.1:20030";
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    RaftAsioPkg s3(3, s3_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2, &s3};
+    CHK_Z( launch_servers(pkgs, false) );
+    CHK_Z( make_group(pkgs) );
+
+    for (auto* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.locking_method_type_ = single_mutex
+                                     ? raft_params::single_mutex
+                                     : raft_params::dual_mutex;
+        pp->raftServer->update_params(param);
+    }
+
+    std::promise<void> append_precommitting;
+    std::promise<void> allow_append_to_continue;
+    std::shared_future<void> continue_append = allow_append_to_continue.get_future();
+    raft_server::req_ext_params ext_params;
+    ext_params.after_precommit_ = [&](const raft_server::req_ext_cb_params&) {
+        append_precommitting.set_value();
+        continue_append.wait();
+    };
+
+    const std::string test_msg = "promotion-lock-regression";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    std::thread append_thread([&] {
+        s1.raftServer->append_entries_ext({msg}, ext_params);
+    });
+
+    bool append_reached_precommit =
+        append_precommitting.get_future().wait_for(std::chrono::seconds(5)) ==
+        std::future_status::ready;
+    if (!append_reached_precommit) {
+        allow_append_to_continue.set_value();
+        append_thread.join();
+        return -1;
+    }
+
+    // At this point the append owns the client-append lock. A promotion must
+    // not allocate/insert its config log until that append has finished.
+    ulong next_slot_before_promotion = s1.raftServer->get_log_store()->next_slot();
+    std::promise<void> promotion_started;
+    cmd_result_code promotion_result = FAILED;
+    std::thread promotion_thread([&] {
+        promotion_started.set_value();
+        ptr<cmd_result<ptr<buffer>>> result =
+            s1.raftServer->flip_learner_flag(s3.myId, true);
+        promotion_result = result->get_result_code();
+    });
+    promotion_started.get_future().wait();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    bool promotion_appended_while_client_append_active = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (s1.raftServer->get_log_store()->next_slot() != next_slot_before_promotion) {
+            promotion_appended_while_client_append_active = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+
+    allow_append_to_continue.set_value();
+    append_thread.join();
+    promotion_thread.join();
+
+    CHK_FALSE(promotion_appended_while_client_append_active);
+    CHK_EQ(cmd_result_code::OK, promotion_result);
+    TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS * 5, "wait for promotion replication");
+    for (auto* pp: pkgs) {
+        ptr<cluster_config> conf = pp->raftServer->get_config();
+        CHK_TRUE(conf->get_server(s3.myId)->is_learner());
+        pp->raftServer->shutdown();
+    }
+    TestSuite::sleep_sec(1, "shutting down");
+    SimpleLogger::shutdown();
+    return 0;
+}
+#endif
+
 int parallel_log_append_test() {
     reset_log_files();
 
@@ -2459,6 +2550,12 @@ int main(int argc, char** argv) {
     ts.doTest( "flip learner flag test",
                flip_learner_flag_test);
 
+#if defined(__linux__) || defined(__APPLE__)
+    ts.doTest( "flip learner flag serializes with append test",
+               flip_learner_flag_serializes_with_append_test,
+               TestRange<bool>( {false, true} ) );
+#endif
+
     ts.doTest( "parallel log append test",
                parallel_log_append_test );
 
@@ -2488,4 +2585,3 @@ int main(int argc, char** argv) {
 
     return 0;
 }
-
