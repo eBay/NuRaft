@@ -2248,6 +2248,86 @@ int extended_append_entries_api_test() {
     return 0;
 }
 
+int auto_forwarding_reconnect_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    auto append_to_s2 = [&](const std::string& test_msg) {
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        return s2.raftServer->append_entries( {msg} );
+    };
+
+    // Append messages to S2, which is a follower.
+    // The first one is forwarded to S1, and the others wait in the queue
+    // as there is only one connection.
+    const size_t NUM = 4;
+    std::vector< ptr< cmd_result< ptr<buffer> > > > results;
+    for (size_t ii=0; ii<NUM; ++ii) {
+        results.push_back( append_to_s2("test" + std::to_string(ii)) );
+    }
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
+
+    // The connection is broken, only the first request should fail.
+    ptr<FakeClient> old_client = s2.fNet->findClient(s1_addr);
+    s2.fNet->abandonClient(s1_addr);
+    s2.fNet->makeReqFail(s1_addr);
+    CHK_TRUE( results[0]->has_result() );
+    CHK_EQ( cmd_result_code::FAILED, results[0]->get_result_code() );
+
+    // Waiting requests should be sent one by one through the single
+    // new connection.
+    for (size_t ii=1; ii<NUM; ++ii) {
+        CHK_FALSE( results[ii]->has_result() );
+        CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
+        s2.fNet->execReqResp(s1_addr);
+        CHK_TRUE( results[ii]->has_result() );
+        CHK_EQ( cmd_result_code::OK, results[ii]->get_result_code() );
+        CHK_TRUE( results[ii]->get_accepted() );
+    }
+    ptr<FakeClient> new_client = s2.fNet->findClient(s1_addr);
+    CHK_TRUE( old_client != new_client );
+
+    // The new connection should be idle now, and be reused.
+    results.push_back( append_to_s2("reuse") );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_TRUE( new_client == s2.fNet->findClient(s1_addr) );
+    s2.fNet->execReqResp(s1_addr);
+    CHK_TRUE( results[NUM]->has_result() );
+    CHK_EQ( cmd_result_code::OK, results[NUM]->get_result_code() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace raft_server_test;
 using namespace raft_server_test;
 
@@ -2330,6 +2410,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "extended append_entries API test",
                extended_append_entries_api_test );
+
+    ts.doTest( "auto forwarding reconnect test",
+               auto_forwarding_reconnect_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

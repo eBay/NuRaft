@@ -32,6 +32,13 @@ limitations under the License.
 namespace nuraft {
 
 struct raft_server::auto_fwd_pkg {
+    auto_fwd_pkg(int32 leader_id) : leader_id_(leader_id) {}
+
+    /**
+     * ID of the leader that RPC clients are connected to.
+     */
+    const int32 leader_id_;
+
     /**
      * Available RPC clients.
      */
@@ -239,7 +246,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         auto_lock(rpc_clients_lock_);
         auto entry = auto_fwd_pkgs_.find(leader_id);
         if (entry == auto_fwd_pkgs_.end()) {
-            cur_pkg = cs_new<auto_fwd_pkg>();
+            cur_pkg = cs_new<auto_fwd_pkg>(leader_id);
             auto_fwd_pkgs_[leader_id] = cur_pkg;
             p_tr("auto forwarding pkg for leader %d not found, created %p",
                  leader_id, cur_pkg.get());
@@ -368,6 +375,33 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             p_tr( "found waiting request in the queue, remaining elems %zu",
                   auto_fwd_reqs_.size() );
             ll.unlock();
+
+            if ( rpc_cli->is_abandoned() &&
+                 cur_pkg->leader_id_ == leader_ ) {
+                // Abandoned connection, need to reconnect. Otherwise, all
+                // waiting requests will fail even though the leader is alive.
+                //
+                // If the leader has been changed, or this server is being
+                // shut down, do not reconnect: the request below will fail
+                // immediately so that the caller can get the result.
+                ptr<srv_config> srv_conf =
+                    get_config()->get_server(cur_pkg->leader_id_);
+                ptr<rpc_client_factory> factory = nullptr;
+                {   std::lock_guard<std::mutex> cl(ctx_->ctx_lock_);
+                    factory = ctx_->rpc_cli_factory_;
+                }
+                ptr<rpc_client> new_cli =
+                    (srv_conf && factory)
+                    ? factory->create_client( srv_conf->get_endpoint() )
+                    : nullptr;
+                if (new_cli) {
+                    p_tr( "replace abandoned connection %p with %p",
+                          rpc_cli.get(), new_cli.get() );
+                    cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+                    cur_pkg->rpc_client_in_use_.insert(new_cli);
+                    rpc_cli = new_cli;
+                }
+            }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,
                                              this,
