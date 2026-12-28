@@ -60,6 +60,14 @@ unit_test(NAME failure_test
     ${EXAMPLES_SRC}/logger.cc
     ${EXAMPLES_SRC}/in_memory_log_store.cxx)
 
+# === Peer next_log_idx clamp regression test (#695) ===
+unit_test(NAME next_log_idx_clamp_test
+    SOURCES
+    unit/next_log_idx_clamp_test.cxx
+    unit/fake_network.cxx
+    ${EXAMPLES_SRC}/logger.cc
+    ${EXAMPLES_SRC}/in_memory_log_store.cxx)
+
 # === ASIO network stuff test, only when ASIO is enabled ===
 if(NOT DISABLE_ASIO)
     unit_test(NAME asio_service_test
