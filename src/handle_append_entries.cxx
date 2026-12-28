@@ -489,6 +489,14 @@ ptr<req_msg> raft_server::create_append_entries_req(ptr<peer>& pp ,
         if (custom_last_log_idx > 0) {
             last_log_idx = custom_last_log_idx;
         } else {
+            // The log of the peer may be longer than mine or, while it waits
+            // for a snapshot, than my snapshot.
+            ulong limit = cur_nxt_idx;
+            if (p.is_snapshot_sync_needed()) {
+                ptr<snapshot> snp = get_last_snapshot();
+                if (snp) limit = snp->get_last_log_idx() + 1;
+            }
+            if (p.get_next_log_idx() > limit) p.set_next_log_idx(limit);
             last_log_idx = p.get_next_log_idx() - 1;
         }
     }
