@@ -647,6 +647,114 @@ int remove_server_on_pending_configs_test() {
     return 0;
 }
 
+static ptr< cmd_result< ptr<buffer> > > append_msg(RaftPkg& leader,
+                                                  const std::string& text) {
+    ptr<buffer> msg = buffer::alloc(text.size() + 1);
+    msg->put(text);
+    msg->pos(0);
+    return leader.raftServer->append_entries({msg});
+}
+
+static bool elect(RaftPkg& srv, const std::vector<std::string>& voters) {
+    for (int ii = 0; ii < 5 && !srv.raftServer->is_leader(); ++ii) {
+        TestSuite::sleep_ms(5);
+        srv.fTimer->invoke(timer_task_type::election_timer);
+        for (int jj = 0; jj < 3; ++jj) {
+            for (auto& voter: voters) {
+                if (!srv.raftServer->is_leader()) srv.fNet->execReqResp(voter);
+            }
+        }
+    }
+    return srv.raftServer->is_leader();
+}
+
+static bool exchange(RaftPkg& leader, RaftPkg& dst,
+                     const std::function<bool()>& done, int limit = 500) {
+    for (int ii = 0; ii < limit && !done(); ++ii) {
+        if (!leader.fNet->execReqResp(dst.myEndpoint)) {
+            leader.fTimer->invoke(timer_task_type::heartbeat_timer);
+        }
+    }
+    return done();
+}
+
+static bool replicate(RaftPkg& leader, RaftPkg& dst, ulong idx) {
+    return exchange(leader, dst, [&]() {
+        return dst.raftServer->get_last_log_idx() >= idx &&
+               dst.sMgr->load_log_store()->term_at(idx) ==
+               leader.sMgr->load_log_store()->term_at(idx);
+    });
+}
+
+static bool wait_until(const std::function<bool()>& reached) {
+    for (int ii = 0; ii < 1000 && !reached(); ++ii) TestSuite::sleep_ms(5);
+    return reached();
+}
+
+int leader_commit_earlier_term_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    raft_params params;
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(10000);
+    params.with_hb_interval(5000);
+    params.with_client_req_timeout(1000000);
+    params.with_reserved_log_items(0);
+    params.with_snapshot_enabled(0);
+    params.with_log_sync_stopping_gap(1);
+    params.return_method_ = raft_params::async_handler;
+
+    CHK_Z( launch_servers(pkgs, &params) );
+    CHK_Z( make_group(pkgs) );
+    const ulong shared = s1.raftServer->get_last_log_idx();
+
+    // S1 writes 150 entries. Nobody gets them.
+    for (int ii = 1; ii <= 150; ++ii) append_msg(s1, "old" + std::to_string(ii));
+
+    // S3 leads the next term and writes at the same place. Nobody gets it.
+    CHK_TRUE( elect(s3, {"S2"}) );
+    append_msg(s3, "new");
+
+    // S1 leads again and sends its first batch, all of an earlier term, to S2.
+    s1.fNet->execReqResp("S2");
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_TRUE( elect(s1, {"S2"}) );
+    CHK_TRUE( exchange(s1, s2, [&]() {
+        return s2.raftServer->get_last_log_idx() == shared + 100;
+    }) );
+    const ulong committed = s1.raftServer->get_target_committed_log_idx();
+    CHK_TRUE( wait_until([&]() {
+        return s1.raftServer->get_committed_log_idx() >= committed;
+    }) );
+
+    // S1 is cut off. S2 votes for S3, whose last entry has the higher term.
+    s3.fNet->execReqResp("S2");
+    CHK_TRUE( elect(s3, {"S2"}) );
+    CHK_TRUE( replicate(s3, s2, s3.raftServer->get_last_log_idx()) );
+    CHK_TRUE( exchange(s3, s2, [&]() {
+        return s3.raftServer->get_target_committed_log_idx() ==
+               s3.raftServer->get_last_log_idx();
+    }) );
+    CHK_TRUE( wait_until([&]() {
+        return s3.getTestSm()->isCommitted("new") > 0;
+    }) );
+
+    CHK_Z( s1.getTestSm()->isCommitted("old1") );
+    CHK_EQ( shared, committed );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace failure_test;
 using namespace failure_test;
 
@@ -677,6 +785,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "remove server on pending configs test",
                remove_server_on_pending_configs_test );
+
+    ts.doTest( "leader commit earlier term test",
+               leader_commit_earlier_term_test );
 
     return 0;
 }
