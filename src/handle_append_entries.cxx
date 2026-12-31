@@ -1627,6 +1627,16 @@ ulong raft_server::get_expected_committed_log_idx() {
         p_tr( "commit index adjusted: %" PRIu64 " -> %" PRIu64,
               aci_params.expected_commit_index_, adjusted_commit_index );
     }
+
+    // WARNING:
+    //   Counting replicas is enough only for the leader's own term
+    //   (Raft paper, section 5.4.2). Logs of a previous term are committed
+    //   together with the first log of this term, which is appended by
+    //   `become_leader()`. A server that is not a leader commits nothing here.
+    if ( role_ != srv_role::leader ||
+         adjusted_commit_index < index_at_becoming_leader_ ) {
+        return quick_commit_index_;
+    }
     return adjusted_commit_index;
 }
 
