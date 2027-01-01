@@ -1509,6 +1509,11 @@ protected:
      */
     struct auto_fwd_req_resp {
         /**
+         * ID of the leader whose connection this request is waiting for.
+         */
+        int32 leader_id;
+
+        /**
          * Request.
          */
         ptr<req_msg> req;

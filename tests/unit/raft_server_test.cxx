@@ -2404,6 +2404,104 @@ int auto_forwarding_reconnect_test() {
     return 0;
 }
 
+int auto_forwarding_leader_change_test(bool old_conn_broken) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    using result_list = std::vector< ptr< cmd_result< ptr<buffer> > > >;
+    auto append_to_s2 = [&](result_list& results, size_t num) {
+        for (size_t ii=0; ii<num; ++ii) {
+            std::string test_msg = "test" + std::to_string(ii);
+            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+            msg->put(test_msg);
+            results.push_back( s2.raftServer->append_entries( {msg} ) );
+        }
+    };
+
+    // One request is forwarded to S1, and the other one is waiting.
+    result_list old_results;
+    append_to_s2(old_results, 2);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
+
+    // S3 becomes the leader. One request is forwarded to S3,
+    // and the others are waiting in the same queue.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->execReqResp(s2_addr);
+    s3.fNet->execReqResp(s2_addr);
+    CHK_EQ( 3, s2.raftServer->get_leader() );
+
+    const size_t NUM = 4;
+    result_list new_results;
+    append_to_s2(new_results, NUM);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3_addr) );
+
+    size_t num_done = 0;
+    if (old_conn_broken) {
+        // Only the requests for S1 should fail.
+        s2.fNet->abandonClient(s1_addr);
+        CHK_TRUE( s2.fNet->makeReqFail(s1_addr) );
+        for (auto& entry: old_results) {
+            CHK_TRUE( entry->has_result() );
+            CHK_EQ( cmd_result_code::FAILED, entry->get_result_code() );
+        }
+    } else {
+        // The connection to S3 can take the request waiting for S1.
+        s2.fNet->execReqResp(s3_addr);
+        s2.fNet->execReqResp(s3_addr);
+        num_done = 1;
+        CHK_TRUE( old_results[1]->has_result() );
+        CHK_EQ( cmd_result_code::OK, old_results[1]->get_result_code() );
+
+        // The connection to S1 should not take requests waiting for S3.
+        s2.fNet->execReqResp(s1_addr);
+        CHK_TRUE( old_results[0]->has_result() );
+        CHK_EQ( 0, s2.fNet->getNumPendingReqs(s1_addr) );
+    }
+
+    // All requests for S3 should succeed.
+    for (size_t ii=num_done; ii<NUM; ++ii) {
+        CHK_FALSE( new_results[ii]->has_result() );
+        CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3_addr) );
+        s2.fNet->execReqResp(s3_addr);
+    }
+    for (auto& entry: new_results) {
+        CHK_TRUE( entry->has_result() );
+        CHK_EQ( cmd_result_code::OK, entry->get_result_code() );
+    }
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace raft_server_test;
 using namespace raft_server_test;
 
@@ -2489,6 +2587,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding reconnect test",
                auto_forwarding_reconnect_test );
+
+    ts.doTest( "auto forwarding leader change test",
+               auto_forwarding_leader_change_test,
+               TestRange<bool>( {false, true} ) );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

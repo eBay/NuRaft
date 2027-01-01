@@ -26,6 +26,7 @@ limitations under the License.
 #include "rpc_cli_factory.hxx"
 #include "tracer.hxx"
 
+#include <algorithm>
 #include <cassert>
 #include <sstream>
 
@@ -298,6 +299,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
                 } else {
                     // Async mode, put it into the queue, and return immediately.
                     auto_fwd_req_resp req_resp_pair;
+                    req_resp_pair.leader_id = leader_id;
                     req_resp_pair.req = req;
                     req_resp_pair.resp = cs_new< cmd_result< ptr<buffer> > >();
 
@@ -380,10 +382,21 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
 
     } else {
         // Async mode, send the request in the queue.
+        //
+        // The queue is shared by all leaders. A connection to the current
+        // leader can take any request, but a connection to an old leader
+        // should not touch requests waiting for the other leaders.
+        auto can_take = [&cur_pkg, this](const auto_fwd_req_resp& ee) {
+            return ee.leader_id == cur_pkg->leader_id_ ||
+                   cur_pkg->leader_id_ == leader_;
+        };
         std::unique_lock<std::mutex> ll(auto_fwd_reqs_lock_);
-        if (!auto_fwd_reqs_.empty()) {
-            auto_fwd_req_resp entry = *auto_fwd_reqs_.begin();
-            auto_fwd_reqs_.pop_front();
+        auto e_req = std::find_if( auto_fwd_reqs_.begin(),
+                                   auto_fwd_reqs_.end(),
+                                   can_take );
+        if (e_req != auto_fwd_reqs_.end()) {
+            auto_fwd_req_resp entry = *e_req;
+            auto_fwd_reqs_.erase(e_req);
             p_tr( "found waiting request in the queue, remaining elems %zu",
                   auto_fwd_reqs_.size() );
             ll.unlock();
@@ -411,11 +424,17 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                 }
 
                 if (!new_cli) {
-                    // Cannot reconnect, all waiting requests should fail
-                    // immediately so that the callers can get the result.
+                    // Cannot reconnect, all waiting requests that this
+                    // connection can take should fail immediately so that
+                    // the callers can get the result.
                     std::list<auto_fwd_req_resp> reqs_to_fail;
                     ll.lock();
-                    reqs_to_fail.swap(auto_fwd_reqs_);
+                    for (auto it = auto_fwd_reqs_.begin(); it != auto_fwd_reqs_.end();) {
+                        auto cur = it++;
+                        if (can_take(*cur)) {
+                            reqs_to_fail.splice(reqs_to_fail.end(), auto_fwd_reqs_, cur);
+                        }
+                    }
                     ll.unlock();
                     reqs_to_fail.push_front(entry);
 
