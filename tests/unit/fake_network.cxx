@@ -258,6 +258,11 @@ void FakeNetwork::makeReqFailAll(const std::string& endpoint) {
     while (makeReqFail(endpoint));
 }
 
+void FakeNetwork::abandonClient(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (conn) conn->abandoned = true;
+}
+
 bool FakeNetwork::handleRespFrom(const std::string& endpoint,
                                  bool random_order)
 {
@@ -354,6 +359,7 @@ static std::atomic<uint64_t> fake_client_id_counter(1);
 FakeClient::FakeClient(FakeNetwork* mother,
                        FakeNetwork* dst)
     : myId(fake_client_id_counter.fetch_add(1))
+    , abandoned(false)
     , motherNet(mother)
     , dstNet(dst)
 {}
@@ -369,6 +375,19 @@ void FakeClient::send(ptr<req_msg>& req,
               motherNet->getEndpoint().c_str(),
               dstNet->getEndpoint().c_str(),
               msg_type_to_string( req->get_type() ).c_str() );
+
+    if (abandoned) {
+        // Same as the real client: abandoned connection cannot be reused,
+        // the request fails immediately in the same thread.
+        ptr<resp_msg> rsp; // empty.
+        ptr<rpc_exception> exp
+            ( cs_new<rpc_exception>
+              ( sstrfmt( "abandoned client to peer %d" )
+                       .fmt( req->get_dst() ),
+                req ) );
+        when_done( rsp, exp );
+        return;
+    }
     pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done) );
 }
 
@@ -387,7 +406,7 @@ uint64_t FakeClient::get_id() const {
 }
 
 bool FakeClient::is_abandoned() const {
-    return false;
+    return abandoned;
 }
 
 

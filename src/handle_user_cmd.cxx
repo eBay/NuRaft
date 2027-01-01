@@ -26,12 +26,20 @@ limitations under the License.
 #include "rpc_cli_factory.hxx"
 #include "tracer.hxx"
 
+#include <algorithm>
 #include <cassert>
 #include <sstream>
 
 namespace nuraft {
 
 struct raft_server::auto_fwd_pkg {
+    auto_fwd_pkg(int32 leader_id) : leader_id_(leader_id) {}
+
+    /**
+     * ID of the leader that RPC clients are connected to.
+     */
+    const int32 leader_id_;
+
     /**
      * Available RPC clients.
      */
@@ -41,6 +49,12 @@ struct raft_server::auto_fwd_pkg {
      * RPC clients in use.
      */
     std::unordered_set<ptr<rpc_client>> rpc_client_in_use_;
+
+    /**
+     * RPC clients that replaced an abandoned one, and have not
+     * completed any request successfully yet.
+     */
+    std::unordered_set<ptr<rpc_client>> rpc_client_reconnected_;
 
     /**
      * Mutex.
@@ -239,7 +253,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         auto_lock(rpc_clients_lock_);
         auto entry = auto_fwd_pkgs_.find(leader_id);
         if (entry == auto_fwd_pkgs_.end()) {
-            cur_pkg = cs_new<auto_fwd_pkg>();
+            cur_pkg = cs_new<auto_fwd_pkg>(leader_id);
             auto_fwd_pkgs_[leader_id] = cur_pkg;
             p_tr("auto forwarding pkg for leader %d not found, created %p",
                  leader_id, cur_pkg.get());
@@ -285,6 +299,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
                 } else {
                     // Async mode, put it into the queue, and return immediately.
                     auto_fwd_req_resp req_resp_pair;
+                    req_resp_pair.leader_id = leader_id;
                     req_resp_pair.req = req;
                     req_resp_pair.resp = cs_new< cmd_result< ptr<buffer> > >();
 
@@ -300,9 +315,11 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
             rpc_cli = *e_rpc;
             if (rpc_cli->is_abandoned()) {
                 // Abandoned connection, need to reconnect.
+                cur_pkg->rpc_client_reconnected_.erase(rpc_cli);
                 ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
                 rpc_cli = ctx_->rpc_cli_factory_->create_client
                           ( srv_conf->get_endpoint() );
+                cur_pkg->rpc_client_reconnected_.insert(rpc_cli);
             }
             cur_pkg->rpc_client_idle_.pop_front();
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
@@ -335,7 +352,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
 }
 
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
-                                            ptr<rpc_client> rpc_cli )
+                                            ptr<rpc_client> rpc_cli,
+                                            bool failed )
 {
     ptr<raft_params> params = ctx_->get_params();
     size_t max_conns =
@@ -353,6 +371,9 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
     };
 
     std::unique_lock<std::mutex> l(cur_pkg->lock_);
+    if (!failed) {
+        cur_pkg->rpc_client_reconnected_.erase(rpc_cli);
+    }
     if (is_blocking_mode) {
         // Blocking mode, put the connection back to idle list,
         // and wake up the sleeping thread.
@@ -361,13 +382,82 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
 
     } else {
         // Async mode, send the request in the queue.
+        //
+        // The queue is shared by all leaders. A connection to the current
+        // leader can take any request, but a connection to an old leader
+        // should not touch requests waiting for the other leaders.
+        auto can_take = [&cur_pkg, this](const auto_fwd_req_resp& ee) {
+            return ee.leader_id == cur_pkg->leader_id_ ||
+                   cur_pkg->leader_id_ == leader_;
+        };
         std::unique_lock<std::mutex> ll(auto_fwd_reqs_lock_);
-        if (!auto_fwd_reqs_.empty()) {
-            auto_fwd_req_resp entry = *auto_fwd_reqs_.begin();
-            auto_fwd_reqs_.pop_front();
+        auto e_req = std::find_if( auto_fwd_reqs_.begin(),
+                                   auto_fwd_reqs_.end(),
+                                   can_take );
+        if (e_req != auto_fwd_reqs_.end()) {
+            auto_fwd_req_resp entry = *e_req;
+            auto_fwd_reqs_.erase(e_req);
             p_tr( "found waiting request in the queue, remaining elems %zu",
                   auto_fwd_reqs_.size() );
             ll.unlock();
+
+            if (rpc_cli->is_abandoned()) {
+                // Abandoned connection, need to reconnect. Otherwise, all
+                // waiting requests will fail even though the leader is alive.
+                //
+                // Do not reconnect if the leader has been changed, this server
+                // is being shut down, or this connection is already a new one
+                // that has not completed any request successfully.
+                ptr<rpc_client> new_cli = nullptr;
+                if ( !cur_pkg->rpc_client_reconnected_.count(rpc_cli) &&
+                     !stopping_ &&
+                     cur_pkg->leader_id_ == leader_ ) {
+                    ptr<srv_config> srv_conf =
+                        get_config()->get_server(cur_pkg->leader_id_);
+                    ptr<rpc_client_factory> factory = nullptr;
+                    {   std::lock_guard<std::mutex> cl(ctx_->ctx_lock_);
+                        factory = ctx_->rpc_cli_factory_;
+                    }
+                    if (srv_conf && factory) {
+                        new_cli = factory->create_client( srv_conf->get_endpoint() );
+                    }
+                }
+
+                if (!new_cli) {
+                    // Cannot reconnect, all waiting requests that this
+                    // connection can take should fail immediately so that
+                    // the callers can get the result.
+                    std::list<auto_fwd_req_resp> reqs_to_fail;
+                    ll.lock();
+                    for (auto it = auto_fwd_reqs_.begin(); it != auto_fwd_reqs_.end();) {
+                        auto cur = it++;
+                        if (can_take(*cur)) {
+                            reqs_to_fail.splice(reqs_to_fail.end(), auto_fwd_reqs_, cur);
+                        }
+                    }
+                    ll.unlock();
+                    reqs_to_fail.push_front(entry);
+
+                    put_back_to_idle_list();
+                    l.unlock();
+                    for (auto& ee: reqs_to_fail) {
+                        ptr<buffer> resp_ctx(nullptr);
+                        ptr<std::exception> perr = cs_new<rpc_exception>
+                            ( "abandoned connection to leader " +
+                                  std::to_string(cur_pkg->leader_id_),
+                              ee.req );
+                        ee.resp->set_result(resp_ctx, perr, cmd_result_code::FAILED);
+                    }
+                    return;
+                }
+
+                p_tr( "replace abandoned connection %p with %p",
+                      rpc_cli.get(), new_cli.get() );
+                cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+                cur_pkg->rpc_client_in_use_.insert(new_cli);
+                cur_pkg->rpc_client_reconnected_.insert(new_cli);
+                rpc_cli = new_cli;
+            }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,
                                              this,
@@ -412,7 +502,7 @@ void raft_server::auto_fwd_resp_handler( ptr<cmd_result<ptr<buffer>>> presult,
     }
 
     presult->set_result(resp_ctx, perr, code);
-    auto_fwd_release_rpc_cli(cur_pkg, rpc_cli);
+    auto_fwd_release_rpc_cli(cur_pkg, rpc_cli, err != nullptr);
 }
 
 void raft_server::cleanup_auto_fwd_pkgs() {
@@ -433,6 +523,7 @@ void raft_server::cleanup_auto_fwd_pkgs() {
         }
         pkg->rpc_client_idle_.clear();
         pkg->rpc_client_in_use_.clear();
+        pkg->rpc_client_reconnected_.clear();
     }
     auto_fwd_pkgs_.clear();
 }

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "raft_server_handler.hxx"
 
+#include <atomic>
 #include <map>
 #include <unordered_map>
 
@@ -83,6 +84,10 @@ public:
                      bool random_order = false);
 
     void makeReqFailAll(const std::string& endpoint);
+
+    // Mark the current connection as abandoned, as a real client does
+    // when its connection is broken.
+    void abandonClient(const std::string& endpoint);
 
     bool handleRespFrom(const std::string& endpoint,
                         bool random_order = false);
@@ -162,6 +167,7 @@ public:
 
 private:
     uint64_t myId;
+    std::atomic<bool> abandoned;
     FakeNetwork* motherNet;
     FakeNetwork* dstNet;
     std::list<FakeNetwork::ReqPkg> pendingReqs;
