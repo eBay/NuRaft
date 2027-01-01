@@ -50,6 +50,12 @@ struct raft_server::auto_fwd_pkg {
     std::unordered_set<ptr<rpc_client>> rpc_client_in_use_;
 
     /**
+     * RPC clients that replaced an abandoned one, and have not
+     * completed any request successfully yet.
+     */
+    std::unordered_set<ptr<rpc_client>> rpc_client_reconnected_;
+
+    /**
      * Mutex.
      */
     std::mutex lock_;
@@ -307,9 +313,11 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
             rpc_cli = *e_rpc;
             if (rpc_cli->is_abandoned()) {
                 // Abandoned connection, need to reconnect.
+                cur_pkg->rpc_client_reconnected_.erase(rpc_cli);
                 ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
                 rpc_cli = ctx_->rpc_cli_factory_->create_client
                           ( srv_conf->get_endpoint() );
+                cur_pkg->rpc_client_reconnected_.insert(rpc_cli);
             }
             cur_pkg->rpc_client_idle_.pop_front();
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
@@ -342,7 +350,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
 }
 
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
-                                            ptr<rpc_client> rpc_cli )
+                                            ptr<rpc_client> rpc_cli,
+                                            bool failed )
 {
     ptr<raft_params> params = ctx_->get_params();
     size_t max_conns =
@@ -360,6 +369,9 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
     };
 
     std::unique_lock<std::mutex> l(cur_pkg->lock_);
+    if (!failed) {
+        cur_pkg->rpc_client_reconnected_.erase(rpc_cli);
+    }
     if (is_blocking_mode) {
         // Blocking mode, put the connection back to idle list,
         // and wake up the sleeping thread.
@@ -376,31 +388,56 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                   auto_fwd_reqs_.size() );
             ll.unlock();
 
-            if ( rpc_cli->is_abandoned() &&
-                 cur_pkg->leader_id_ == leader_ ) {
+            if (rpc_cli->is_abandoned()) {
                 // Abandoned connection, need to reconnect. Otherwise, all
                 // waiting requests will fail even though the leader is alive.
                 //
-                // If the leader has been changed, or this server is being
-                // shut down, do not reconnect: the request below will fail
-                // immediately so that the caller can get the result.
-                ptr<srv_config> srv_conf =
-                    get_config()->get_server(cur_pkg->leader_id_);
-                ptr<rpc_client_factory> factory = nullptr;
-                {   std::lock_guard<std::mutex> cl(ctx_->ctx_lock_);
-                    factory = ctx_->rpc_cli_factory_;
+                // Do not reconnect if the leader has been changed, this server
+                // is being shut down, or this connection is already a new one
+                // that has not completed any request successfully.
+                ptr<rpc_client> new_cli = nullptr;
+                if ( !cur_pkg->rpc_client_reconnected_.count(rpc_cli) &&
+                     !stopping_ &&
+                     cur_pkg->leader_id_ == leader_ ) {
+                    ptr<srv_config> srv_conf =
+                        get_config()->get_server(cur_pkg->leader_id_);
+                    ptr<rpc_client_factory> factory = nullptr;
+                    {   std::lock_guard<std::mutex> cl(ctx_->ctx_lock_);
+                        factory = ctx_->rpc_cli_factory_;
+                    }
+                    if (srv_conf && factory) {
+                        new_cli = factory->create_client( srv_conf->get_endpoint() );
+                    }
                 }
-                ptr<rpc_client> new_cli =
-                    (srv_conf && factory)
-                    ? factory->create_client( srv_conf->get_endpoint() )
-                    : nullptr;
-                if (new_cli) {
-                    p_tr( "replace abandoned connection %p with %p",
-                          rpc_cli.get(), new_cli.get() );
-                    cur_pkg->rpc_client_in_use_.erase(rpc_cli);
-                    cur_pkg->rpc_client_in_use_.insert(new_cli);
-                    rpc_cli = new_cli;
+
+                if (!new_cli) {
+                    // Cannot reconnect, all waiting requests should fail
+                    // immediately so that the callers can get the result.
+                    std::list<auto_fwd_req_resp> reqs_to_fail;
+                    ll.lock();
+                    reqs_to_fail.swap(auto_fwd_reqs_);
+                    ll.unlock();
+                    reqs_to_fail.push_front(entry);
+
+                    put_back_to_idle_list();
+                    l.unlock();
+                    for (auto& ee: reqs_to_fail) {
+                        ptr<buffer> resp_ctx(nullptr);
+                        ptr<std::exception> perr = cs_new<rpc_exception>
+                            ( "abandoned connection to leader " +
+                                  std::to_string(cur_pkg->leader_id_),
+                              ee.req );
+                        ee.resp->set_result(resp_ctx, perr, cmd_result_code::FAILED);
+                    }
+                    return;
                 }
+
+                p_tr( "replace abandoned connection %p with %p",
+                      rpc_cli.get(), new_cli.get() );
+                cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+                cur_pkg->rpc_client_in_use_.insert(new_cli);
+                cur_pkg->rpc_client_reconnected_.insert(new_cli);
+                rpc_cli = new_cli;
             }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,
@@ -446,7 +483,7 @@ void raft_server::auto_fwd_resp_handler( ptr<cmd_result<ptr<buffer>>> presult,
     }
 
     presult->set_result(resp_ctx, perr, code);
-    auto_fwd_release_rpc_cli(cur_pkg, rpc_cli);
+    auto_fwd_release_rpc_cli(cur_pkg, rpc_cli, err != nullptr);
 }
 
 void raft_server::cleanup_auto_fwd_pkgs() {
@@ -467,6 +504,7 @@ void raft_server::cleanup_auto_fwd_pkgs() {
         }
         pkg->rpc_client_idle_.clear();
         pkg->rpc_client_in_use_.clear();
+        pkg->rpc_client_reconnected_.clear();
     }
     auto_fwd_pkgs_.clear();
 }

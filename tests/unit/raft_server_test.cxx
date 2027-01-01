@@ -2317,6 +2317,82 @@ int auto_forwarding_reconnect_test() {
     CHK_TRUE( results[NUM]->has_result() );
     CHK_EQ( cmd_result_code::OK, results[NUM]->get_result_code() );
 
+    // If S2 should not reconnect, all waiting requests should fail at once,
+    // without creating a new connection.
+    auto no_reconnect = [&](const std::string& leader_addr,
+                            std::function<void()> event) -> int {
+        results.clear();
+        for (size_t ii=0; ii<NUM; ++ii) {
+            results.push_back( append_to_s2("fail" + std::to_string(ii)) );
+        }
+        event();
+
+        ptr<FakeClient> last_client = s2.fNet->findClient(leader_addr);
+        s2.fNet->abandonClient(leader_addr);
+        CHK_TRUE( s2.fNet->makeReqFail(leader_addr) );
+        for (auto& entry: results) {
+            CHK_TRUE( entry->has_result() );
+            CHK_EQ( cmd_result_code::FAILED, entry->get_result_code() );
+        }
+        CHK_TRUE( last_client == s2.fNet->findClient(leader_addr) );
+        return 0;
+    };
+
+    // The new connection fails on its first request.
+    CHK_Z( no_reconnect( s1_addr, [&]() {
+        s2.fNet->abandonClient(s1_addr);
+        s2.fNet->makeReqFail(s1_addr);
+    } ) );
+
+    // The idle connection is abandoned, so that the next request replaces it.
+    // The new connection fails on its first request as well.
+    ptr<FakeClient> idle_client = s2.fNet->findClient(s1_addr);
+    CHK_Z( no_reconnect( s1_addr, [&]() {} ) );
+    CHK_TRUE( idle_client != s2.fNet->findClient(s1_addr) );
+    // Only this test and the fake network should hold the replaced one.
+    CHK_EQ( 2, idle_client.use_count() );
+
+    // The new connection fails on its first request without being abandoned,
+    // as a real client does if it cannot resolve the host, and then it is
+    // abandoned on the next request.
+    CHK_Z( no_reconnect( s1_addr, [&]() {
+        s2.fNet->makeReqFail(s1_addr);
+    } ) );
+
+    // Once a request succeeds, S2 can reconnect again.
+    auto succeed = [&]() -> int {
+        ptr< cmd_result< ptr<buffer> > > result = append_to_s2("succeed");
+        s2.fNet->execReqResp(s1_addr);
+        CHK_TRUE( result->has_result() );
+        CHK_EQ( cmd_result_code::OK, result->get_result_code() );
+        return 0;
+    };
+
+    // The client factory is released, as `shutdown()` does.
+    CHK_Z( succeed() );
+    CHK_Z( no_reconnect( s1_addr, [&]() {
+        std::lock_guard<std::mutex> l(s2.ctx->ctx_lock_);
+        s2.ctx->rpc_cli_factory_.reset();
+    } ) );
+    {   std::lock_guard<std::mutex> l(s2.ctx->ctx_lock_);
+        s2.ctx->rpc_cli_factory_ = s2.rpcCliFactory;
+    }
+
+    // S3 becomes the leader.
+    CHK_Z( succeed() );
+    CHK_Z( no_reconnect( s1_addr, [&]() {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+        s3.fTimer->invoke( timer_task_type::election_timer );
+        s3.fNet->execReqResp(s2_addr);
+        s3.fNet->execReqResp(s2_addr);
+    } ) );
+    CHK_EQ( 3, s2.raftServer->get_leader() );
+
+    // S2 is being stopped.
+    CHK_Z( no_reconnect( s3_addr, [&]() { s2.raftServer->stop_server(); } ) );
+
     print_stats(pkgs);
 
     s1.raftServer->shutdown();

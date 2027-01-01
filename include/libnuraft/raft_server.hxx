@@ -1183,7 +1183,8 @@ protected:
                            const req_ext_params& ext_params = req_ext_params());
 
     void auto_fwd_release_rpc_cli(ptr<auto_fwd_pkg> cur_pkg,
-                                  ptr<rpc_client> rpc_cli);
+                                  ptr<rpc_client> rpc_cli,
+                                  bool failed);
 
 
     void auto_fwd_resp_handler(ptr<cmd_result<ptr<buffer>>> presult,
